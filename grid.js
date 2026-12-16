@@ -5,11 +5,10 @@ const ctx = canvas.getContext('2d');
 
 // -------------------- Конфигурация --------------------
 const CONFIG = {
-  MENU_LEFT_MARGIN: 330,
 
   HEX: {
     SIZE: 32,
-    POINTY_TOP: {
+    FLAT_TOP: {
       // hexToPixelRaw: px = size * (1.5 * q), py = size * (sqrt(3) * r + sqrt(3)/2 * q)
       X_FACTOR: 1.5,
       Y_R_FACTOR: Math.sqrt(3),
@@ -74,7 +73,7 @@ function parseKey(key) {
   };
 }
 
-// Направления соседей для осевых координат (pointy-top)
+// Направления соседей для осевых координат (flat-top)
 const DIRECTIONS = Object.freeze([
   [1, 0],
   [1, -1],
@@ -132,9 +131,9 @@ function getCellVisual(cell) {
   };
 }
 
-// -------------------- Координатная математика (осевая система с pointy-top) --------------------
+// -------------------- Координатная математика (осевая система с flat-top) --------------------
 function hexToPixelRaw(x, y) {
-  const P = CONFIG.HEX.POINTY_TOP;
+  const P = CONFIG.HEX.FLAT_TOP;
   return {
     px: HEX_SIZE * (P.X_FACTOR * x),
     py: HEX_SIZE * (P.Y_R_FACTOR * y + P.Y_Q_FACTOR * x)
@@ -196,35 +195,13 @@ function generateGrid(radius) {
 }
 
 // -------------------- Центрирование --------------------
-function getHexBounds() {
-  let minX = Infinity,
-    maxX = -Infinity,
-    minY = Infinity,
-    maxY = -Infinity;
-
-  for (const [key] of gridState) {
-    const { x, y } = parseKey(key);
-    const { px, py } = hexToPixelRaw(x, y);
-    minX = Math.min(minX, px - HEX_SIZE);
-    maxX = Math.max(maxX, px + HEX_SIZE);
-    minY = Math.min(minY, py - HEX_SIZE);
-    maxY = Math.max(maxY, py + HEX_SIZE);
-  }
-  return { minX, maxX, minY, maxY };
-}
-
 function updateOffsets() {
-  if (gridState.size === 0) return;
-
-  const { minX, maxX, minY, maxY } = getHexBounds();
-
-  // Меню имеет ширину 310px + отступы, оставляем 330px слева
-  OFFSET_X = CONFIG.MENU_LEFT_MARGIN - minX;
-
-  // Центрируем по вертикали
-  OFFSET_Y = canvas.height / 2 - (minY + maxY) / 2;
-
-  // Сдвиг изменился — экранные координаты нужно пересчитать
+  const scale = canvas.width / (canvas.clientWidth || canvas.width);
+  HEX_SIZE = Math.min(42 * scale, canvas.width / (3 * currentRadius + 2.5),
+    canvas.height / (Math.sqrt(3) * currentRadius * 2 + 2.5));
+  window.HEX_SIZE = HEX_SIZE;
+  OFFSET_X = canvas.width / 2;
+  OFFSET_Y = canvas.height / 2;
   clearPixelCache();
 }
 
@@ -232,7 +209,7 @@ function updateOffsets() {
 function drawHexagon(cx, cy, cell) {
   ctx.beginPath();
   for (let i = 0; i < 6; i++) {
-    const angle = (Math.PI / 3) * i - Math.PI / 6;
+    const angle = (Math.PI / 3) * i;
     const x = cx + HEX_SIZE * Math.cos(angle);
     const y = cy + HEX_SIZE * Math.sin(angle);
     if (i === 0) ctx.moveTo(x, y);
@@ -280,12 +257,6 @@ function getRecipe(aspect) {
 
 function isValidRecipe(recipe) {
   return Array.isArray(recipe) && recipe.length === 2;
-}
-
-function shouldConnect(cellAspect, neighborAspect) {
-  const recipe = getRecipe(cellAspect);
-  if (!isValidRecipe(recipe)) return false;
-  return recipe.includes(neighborAspect);
 }
 
 function drawConnectionsForCell(key, cell, drawnEdges) {
@@ -374,20 +345,14 @@ function findShortestPath(startKey, endKey) {
 
 // -------------------- Подгонка размера canvas --------------------
 function resizeCanvas() {
-  canvas.width = window.innerWidth;
-  canvas.height = window.innerHeight;
-
-  updateOffsets(); // внутри сбросит pixelCache
+  const scale = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(canvas.clientWidth * scale);
+  canvas.height = Math.round(canvas.clientHeight * scale);
+  updateOffsets();
   redraw();
 }
 
-window.addEventListener('resize', () => {
-  resizeCanvas();
-  if (window.scheduleTableRefresh) {
-    // Небольшая задержка для завершения отрисовки
-    setTimeout(() => window.scheduleTableRefresh(), 100);
-  }
-});
+new ResizeObserver(resizeCanvas).observe(canvas);
 
 // -------------------- Экспорт API --------------------
 // Новый единый объект (с сохранением обратной совместимости со старыми window.*)
