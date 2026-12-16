@@ -1004,7 +1004,7 @@ function layoutSummary(layout, drawnCount) {
   const c = layout.counts;
   const duplicates = Math.max(0, drawnCount - c.scripts - c.merged);
   return `Объектов: ${drawnCount}, дубликатов объединено: ${duplicates}, клеток: ${c.detected}, ` +
-    `аспектов: ${c.aspects}, свободных: ${c.free}, под вопросом: ${c.unknown}, знаков script в поле: ${c.blocked}, ` +
+    `аспектов: ${c.aspects}, свободных: ${c.free}, знаков script в поле: ${c.blocked}, ` +
     `неизвестных: ${c.unsupported}, отклонено: ${c.rejected}.`;
 }
 
@@ -1039,8 +1039,10 @@ function showRecognitionPreview(announce = false, autoApply = true) {
     pending.layout = layout;
     pending.stale = pending.stale || pending.revision !== revision;
     if (!$("manualPreview").checked) {
-      if (autoApply && layout.ok) applyPendingRecognition();
-      else if (!layout.ok) recogLog(layout.error, true);
+      if (autoApply && layout.ok) {
+        updatePendingSummary("Распознавание: ");
+        applyPendingRecognition();
+      } else if (!layout.ok) recogLog(layout.error, true);
       return;
     }
     setPreviewVisibility(true);
