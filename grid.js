@@ -114,6 +114,7 @@ function getCellVisual(cell) {
   if (active) {
     if (waiting) fillStyle = CONFIG.COLORS.ACTIVE_ASPECT_WAIT_FILL;
     else if (done) fillStyle = CONFIG.COLORS.ACTIVE_ASPECT_DONE_FILL;
+    else if (cell.recovered) fillStyle = 'rgba(230, 150, 70, 0.35)';
     else fillStyle = CONFIG.COLORS.ACTIVE_EMPTY_FILL;
   } else {
     fillStyle = CONFIG.COLORS.INACTIVE_FILL;
@@ -122,6 +123,8 @@ function getCellVisual(cell) {
   let strokeStyle;
   if (waiting) strokeStyle = CONFIG.COLORS.ACTIVE_ASPECT_WAIT_STROKE;
   else if (done) strokeStyle = CONFIG.COLORS.ACTIVE_ASPECT_DONE_STROKE;
+  else if (active && cell.recovered) strokeStyle = '#ffb366';
+  else if (cell.unsupported) strokeStyle = '#ff7777';
   else strokeStyle = active ? CONFIG.COLORS.ACTIVE_EMPTY_STROKE : CONFIG.COLORS.INACTIVE_STROKE;
 
   return {
@@ -187,7 +190,10 @@ function generateGrid(radius) {
     const yMin = Math.max(-radius, -radius - x);
     const yMax = Math.min(radius, radius - x);
     for (let y = yMin; y <= yMax; y++) {
-      gridState.set(makeKey(x, y), { active: true, aspect: null, generated: false });
+      gridState.set(makeKey(x, y), {
+        active: true, aspect: null, generated: false,
+        recovered: false, unsupported: null
+      });
     }
   }
   currentRadius = radius;
@@ -224,6 +230,20 @@ function drawHexagon(cx, cy, cell) {
   ctx.strokeStyle = visual.strokeStyle;
   ctx.lineWidth = visual.lineWidth;
   ctx.stroke();
+
+  if (cell.active && cell.recovered && !hasAspect(cell)) {
+    ctx.fillStyle = '#ffcc99';
+    ctx.font = `bold ${HEX_SIZE * CONFIG.CELL.TEXT_SCALE}px "Segoe UI", monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('?', cx, cy);
+  } else if (!cell.active && cell.unsupported) {
+    ctx.fillStyle = '#ff9999';
+    ctx.font = `bold ${HEX_SIZE * CONFIG.CELL.TEXT_SCALE}px "Segoe UI", monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(String(cell.unsupported).substring(0, 6), cx, cy);
+  }
 
   if (cell.aspect) {
     const img = aspectImages.get(cell.aspect);

@@ -1,40 +1,83 @@
 """Serve the baseline on 8001 and the candidate on 8000, then run with Playwright."""
+import argparse
 from statistics import median
+
 from playwright.sync_api import sync_playwright
 
-with sync_playwright() as playwright:
-    browser = playwright.chromium.launch(executable_path="/usr/bin/chromium")
-    ready = {8001: [], 8000: []}
+from browser_support import launch_chromium, watch_errors
+
+
+def measure(browser, url):
+    ready = []
     for _ in range(3):
-        for port, times in ready.items():
-            page = browser.new_page()
-            page.goto(f"http://127.0.0.1:{port}/")
-            page.wait_for_selector("#aspects-grid img")
-            times.append(round(page.evaluate("performance.now()")))
-            page.close()
-    for port, times in ready.items():
-        print(port, "table ready (ms)", times, median(times), flush=True)
         page = browser.new_page()
-        page.route("https://**", lambda route: route.abort())
-        page.goto(f"http://127.0.0.1:{port}/")
+        errors = watch_errors(page)
+        page.goto(url)
         page.wait_for_selector("#aspects-grid img")
-        samples, generated = page.evaluate("""async () => {
-          importText.value = JSON.stringify({
-            version: 'full_aspects_4.3', radius: 4, activeCells: [...gridState.keys()],
-            aspectCells: ['-4,0:aer', '4,0:terra']
-          });
-          importBtn.click();
-          const times = [];
-          for (let i = 0; i < 5; i++) {
-            const start = performance.now();
-            calculateBtn.click();
-            while (calculateBtn.textContent.includes('Отменить')) {
-              await new Promise(resolve => setTimeout(resolve, 1));
-            }
-            times.push(Math.round(performance.now() - start));
-          }
-          return [times, [...gridState.values()].filter(cell => cell.generated).length];
-        }""")
-        print(port, "solve (ms)", samples, median(samples), "generated", generated, flush=True)
+        ready.append(round(page.evaluate("performance.now()")))
+        assert not errors, errors
         page.close()
-    browser.close()
+
+    page = browser.new_page()
+    errors = watch_errors(page)
+    page.goto(url)
+    page.wait_for_selector("#aspects-grid img")
+    state = {
+        "version": "full_aspects_4.3",
+        "radius": 4,
+        "activeCells": [f"{x},0" for x in range(-4, 5)],
+        "aspectCells": ["-4,0:aer", "4,0:terra"],
+    }
+    page.evaluate("""state => {
+        document.querySelector('#importText').value = JSON.stringify(state);
+        document.querySelector('#importBtn').click();
+    }""", state)
+    samples, generated, anchors, status = page.evaluate("""async () => {
+        const button = document.querySelector('#calculateBtn');
+        const times = [];
+        for (let i = 0; i < 5; i++) {
+            const start = performance.now();
+            await new Promise((resolve, reject) => {
+                const observer = new MutationObserver(() => {
+                    if (button.textContent.includes('Отменить')) return;
+                    clearTimeout(timeout);
+                    observer.disconnect();
+                    resolve();
+                });
+                const timeout = setTimeout(() => {
+                    observer.disconnect();
+                    reject(new Error('Solver did not finish in 10 seconds'));
+                }, 10000);
+                observer.observe(button, { childList: true });
+                button.click();
+            });
+            times.push(Math.round(performance.now() - start));
+        }
+        return [times, [...gridState.values()].filter(cell => cell.generated).length,
+                [gridState.get('-4,0').aspect, gridState.get('4,0').aspect],
+                document.querySelector('#status').textContent];
+    }""")
+    assert generated == 7 and anchors == ["aer", "terra"], (url, generated, anchors, status)
+    assert "Сеть построена." in status, (url, status)
+    assert not errors, errors
+    page.close()
+    print(url, "table ready (ms)", ready, "median", median(ready), flush=True)
+    print(url, "solve (ms)", samples, "median", median(samples), "generated", generated, flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline-url", default="http://127.0.0.1:8001/")
+    parser.add_argument("--url", default="http://127.0.0.1:8000/")
+    args = parser.parse_args()
+    with sync_playwright() as playwright:
+        browser = launch_chromium(playwright)
+        try:
+            measure(browser, args.baseline_url)
+            measure(browser, args.url)
+        finally:
+            browser.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -28,8 +28,11 @@ test("blocked intermediates are excluded, blocked endpoints are allowed", () => 
 });
 
 test("a failed nearest candidate does not prevent a later connection", () => {
+  // terra is isolated: it has no free neighbour, and neither aer nor lux is
+  // compatible with it. So the optimal result connects aer-lux and leaves 1.
   const result = line(["terra", "aer", "lux"]);
-  assert.equal(result.remaining, 2);
+  assert.equal(result.remaining, 1);
+  assert.equal(result.added.size, 0);
   const grid = new Map(["aer", "terra", "lux"].map((aspect, i) =>
     [["0,0", "1,0", "0,1"][i], { active: true, aspect }]));
   assert.equal(solve({ grid, directions, blocked: new Set() }).remaining, 1);
@@ -88,8 +91,16 @@ test("adjacent fixed endpoints and reverse recipes prevent false warnings", () =
 test("recipe validation excludes unknown names, malformed parts and self references", () => {
   assert.ok(validRecipe("auram", []));
   assert.ok(validRecipe("auram", ["terra", "aqua"]));
+  assert.ok(validRecipe("auram", ["aqua", "aqua"]));
   assert.ok(!validRecipe("__proto__", []));
-  for (const parts of [null, ["aer"], ["auram","aer"], ["unknown","aer"]]) {
+  for (const parts of [null, ["aer"], ["auram","aer"], ["unknown","aer"], ["unknown","unknown"]]) {
     assert.ok(!validRecipe("auram", parts));
   }
+});
+
+test("a recipe with two identical components is solvable as a single edge", () => {
+  const grid = new Map([["0,0", { active: true, aspect: "terra" }], ["1,0", { active: true, aspect: "aer" }]]);
+  const recipes = { ...ASPECT_RECIPES, terra: ["aer", "aer"] };
+  const result = solve({ grid, directions, recipes, blocked: new Set() });
+  assert.equal(result.remaining, 0);
 });

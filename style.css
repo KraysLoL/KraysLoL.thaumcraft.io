@@ -55,8 +55,14 @@ output[data-type=warn] { color:#ffda8b }
 #aspect-tooltip { opacity:0 }
 summary { font-weight:600 }
 details[open] summary, input[type=file] { margin-bottom:12px }
-textarea,progress,#recognitionCanvas,#filter { width:100% }
-textarea,#recognitionCanvas { margin:10px 0 }
+textarea,#recognitionBase,#recognitionCanvas,#filter { width:100% }
+textarea { margin:10px 0 }
+#recognitionStage { position:relative; margin:10px 0 }
+#recognitionStage canvas { display:block; height:auto }
+#recognitionCanvas { position:absolute; inset:0; margin:0 }
+#recognitionControls { margin-top:10px }
+#recognitionControls small { margin-top:6px }
+#datasetPanel button { margin-top:10px }
 input[type=range] { flex:1 }
 #log { max-height:210px; overflow:auto; overflow-wrap:anywhere; margin-bottom:10px }
 @media(max-width:820px) {

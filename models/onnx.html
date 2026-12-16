@@ -26,9 +26,20 @@ h2{
     margin-bottom:20px;
 }
 
-canvas{
-    border:1px solid #555;
+.stage{
+    position:relative;
     max-width:100%;
+}
+.stage canvas{
+    display:block;
+    width:100%;
+    height:auto;
+}
+#canvas{
+    position:absolute;
+    inset:0;
+}
+#base{
     background:#222;
 }
 
@@ -79,16 +90,21 @@ value="0.25">
 
 </div>
 
-<canvas id="canvas"></canvas>
+<div class="stage">
+  <canvas id="base" aria-hidden="true"></canvas>
+  <canvas id="canvas"></canvas>
+</div>
 
 <div id="log"></div>
 
 <script type="module">
-import { initYOLO, infer, renderRecognition } from "../detection.js";
+import { initYOLO, infer, preparePreview, drawRecognition } from "../detection.js";
 
 const upload = document.getElementById("upload");
 const threshold = document.getElementById("conf");
 const journal = document.getElementById("log");
+const baseCanvas = document.getElementById("base");
+const overlayCanvas = document.getElementById("canvas");
 let result;
 
 function log(message, error = false) {
@@ -102,7 +118,8 @@ function log(message, error = false) {
 
 function draw() {
   if (!result) return;
-  const { count } = renderRecognition(result, document.getElementById("canvas"), threshold.valueAsNumber);
+  preparePreview(result, baseCanvas, overlayCanvas);
+  const { count } = drawRecognition(result, overlayCanvas, threshold.valueAsNumber);
   log("FINAL=" + count);
 }
 
@@ -125,7 +142,7 @@ upload.onchange = async () => {
     if (img.width * img.height > 16777216) throw new Error("Изображение больше 16 Мп");
     await initYOLO(log);
     result = await infer(img);
-    log("dims=" + JSON.stringify(result.output.dims));
+    log("dims=" + JSON.stringify(result.dims));
     draw();
   } catch (e) {
     log(e.message, true);

@@ -24,7 +24,7 @@ function icon(name) {
   return img;
 }
 
-export function initRecipes(onChange) {
+export function initRecipes(onChange = () => {}, onBeforeChange = () => {}) {
   const panel = document.getElementById("recipes");
   const list = document.getElementById("recipeList");
   const filter = document.getElementById("recipeFilter");
@@ -36,31 +36,45 @@ export function initRecipes(onChange) {
 
   try {
     const saved = JSON.parse(localStorage.getItem(key) || "{}");
+    if (saved === null || typeof saved !== "object" || Array.isArray(saved)) throw new Error();
     for (const [name, parts] of Object.entries(saved)) {
-      if (validRecipe(name, parts)) recipes[name] = parts;
+      if (validRecipe(name, parts)) recipes[name] = [...parts];
       else notice.textContent = "Некорректные рецепты пропущены.";
     }
   } catch {
     notice.textContent = "Не удалось прочитать настройки. Используются стандартные рецепты.";
   }
 
+  function changedNames() {
+    return ALL_ASPECTS.filter(custom);
+  }
+
   function updateCount() {
-    const changed = ALL_ASPECTS.filter(custom);
+    const changed = changedNames();
     count.textContent = changed.length ? "· изменено " + changed.length : "· " + ALL_ASPECTS.length;
     reset.hidden = !changed.length;
     return changed;
   }
 
+  function persist(changed) {
+    try {
+      if (changed.length) {
+        localStorage.setItem(key, JSON.stringify(Object.fromEntries(changed.map(n => [n, recipes[n]]))));
+      } else {
+        localStorage.removeItem(key);
+      }
+      return "";
+    } catch {
+      return " Не удалось сохранить в браузере. Изменения действуют до перезагрузки.";
+    }
+  }
+
   function apply(message) {
     const changed = updateCount();
-    try {
-      localStorage.setItem(key, JSON.stringify(Object.fromEntries(changed.map(n => [n, recipes[n]]))));
-    } catch {
-      message += " Не удалось сохранить в браузере. Изменения действуют до перезагрузки.";
-    }
-    notice.textContent = message;
+    const fullMessage = message + persist(changed);
+    notice.textContent = fullMessage;
     render();
-    onChange(message);
+    onChange(fullMessage);
   }
 
   function edit(row, name) {
@@ -95,15 +109,27 @@ export function initRecipes(onChange) {
     restore.textContent = "Сбросить";
     restore.disabled = !custom(name);
     restore.onclick = () => {
-      recipes[name] = defaults[name];
+      onBeforeChange();
+      recipes[name] = [...defaults[name]];
       apply("Восстановлен рецепт " + title(name) + ".");
     };
     editor.append(save, restore);
     editor.onsubmit = event => {
       event.preventDefault();
+      if (!basic.checked && selects.some(select => !select.value)) {
+        notice.textContent = "Рецепт не применён: выберите оба компонента или отметьте «Базовый аспект».";
+        return;
+      }
       const parts = basic.checked ? [] : selects.map(select => select.value);
-      if (!validRecipe(name, parts)) return;
-      if (same(parts, recipes[name])) return editor.remove();
+      if (!validRecipe(name, parts)) {
+        notice.textContent = "Рецепт не применён: выберите два допустимых аспекта, отличных от " + title(name) + ".";
+        return;
+      }
+      if (same(parts, recipes[name])) {
+        notice.textContent = "Рецепт " + title(name) + " не изменился.";
+        return editor.remove();
+      }
+      onBeforeChange();
       recipes[name] = parts;
       apply("Обновлён рецепт " + title(name) + ".");
     };
@@ -131,12 +157,35 @@ export function initRecipes(onChange) {
     if (!list.childElementCount) list.textContent = "Ничего не найдено";
   }
 
+  function getOverrides() {
+    return Object.fromEntries(changedNames().map(name => [name, [...recipes[name]]]));
+  }
+
+  // Replace all overrides atomically without notifying the caller as a user edit.
+  function setOverrides(overrides = {}, { persist: persistChanges = true } = {}) {
+    for (const name of ALL_ASPECTS) recipes[name] = [...defaults[name]];
+    for (const [name, parts] of Object.entries(overrides || {})) {
+      if (validRecipe(name, parts)) recipes[name] = [...parts];
+    }
+    editor?.remove();
+    editor = undefined;
+    const changed = updateCount();
+    const error = persistChanges ? persist(changed) : "";
+    if (panel.open) render();
+    else list.replaceChildren();
+    notice.textContent = error;
+    return error;
+  }
+
   reset.onclick = () => {
     if (!confirm("Сбросить все изменённые рецепты?")) return;
-    Object.assign(recipes, defaults);
+    onBeforeChange();
+    for (const name of ALL_ASPECTS) recipes[name] = [...defaults[name]];
     apply("Стандартные рецепты восстановлены.");
   };
   updateCount();
   panel.ontoggle = () => { if (panel.open && !list.childElementCount) render(); };
   filter.oninput = render;
+
+  return { getOverrides, setOverrides, render, updateCount };
 }

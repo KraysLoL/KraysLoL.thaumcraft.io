@@ -12,6 +12,8 @@
   <section class="board">
     <div class="row">
       <h1>Поле</h1>
+      <button id="undoBtn" type="button" disabled title="Отменить последнее действие">Отменить</button>
+      <button id="redoBtn" type="button" disabled title="Повторить отменённое действие">Повторить</button>
       <button class="radius-btn" data-radius="2">R3</button>
       <button class="radius-btn" data-radius="3">R4</button>
       <button class="radius-btn" data-radius="4">R5</button>
@@ -44,7 +46,18 @@
       <div class="row">Примеры <button id="testR3">R3</button><button id="testR4">R4</button><button id="testR5">R5</button></div>
       <label class="row">Порог <input type="range" id="conf" min="0" max="1" step="0.01" value="0.31"><span id="confv">0.31</span></label>
       <progress hidden id="busy" aria-label="Распознавание"></progress>
-      <canvas hidden id="recognitionCanvas"></canvas>
+      <div id="recognitionStage" hidden>
+        <canvas id="recognitionBase" aria-hidden="true"></canvas>
+        <canvas id="recognitionCanvas" aria-label="Предпросмотр распознавания"></canvas>
+      </div>
+      <div id="recognitionControls" hidden>
+        <small id="recognitionSummary" role="status"></small>
+        <div class="row">
+          <button id="applyRecognitionBtn" type="button">Применить к полю</button>
+          <button id="cancelRecognitionBtn" type="button">Отменить</button>
+        </div>
+        <small>Предпросмотр не меняет поле. После применения автоматически восстановленные клетки отмечены оранжевым и доступны для ручной проверки. Неизвестные аспекты остаются неактивными.</small>
+      </div>
     </details>
     <details>
       <summary>Сохранение и импорт</summary>
@@ -55,6 +68,12 @@
       </div>
       <textarea id="importText" aria-label="Импорт JSON" rows="4" placeholder="Вставьте JSON состояния"></textarea>
       <button id="importBtn">Загрузить состояние</button>
+    </details>
+    <details id="datasetPanel">
+      <summary>Датасет для обучения</summary>
+      <small>После применения распознавания сохраните исправленную разметку текущего поля в локальный JSON. Изображение остаётся на компьютере и не отправляется на серверы.</small>
+      <button id="saveDatasetBtn" type="button">Сохранить исправленный пример</button>
+      <small id="datasetNotice" role="status"></small>
     </details>
     <details id="recipes">
       <summary>Рецепты аспектов <span id="recipeCount"></span></summary>
