@@ -69,7 +69,7 @@ test("reconstructLayout fits a full noisy R5 field without losing cells", () => 
   assert.equal(layout.radius, 4);
   assert.ok(Math.abs(layout.step - STEP) < 1);
   assert.equal(layout.counts.detected, 61);
-  assert.equal(layout.counts.recovered, 0);
+  assert.equal(layout.counts.unknown, 0);
   assert.equal(layout.counts.rejected, 0);
   assert.equal(new Set(layout.cells.map(c => c.key)).size, 61);
   assert.equal(toFieldState(layout).activeCells.length, 61);
@@ -83,6 +83,7 @@ for (const radius of [2, 3, 4]) {
     for (const coords of [full, partial]) {
       const layout = reconstructLayout(detections(coords));
       assert.equal(layout.radius, radius);
+      assert.deepEqual(toFieldState(layout).activeCells.sort(), coords.map(String).sort());
       assert.deepEqual(layout.detected.map(cell => cell.key).sort(),
         coords.map(([x, y]) => `${x},${y}`).sort());
       assert.equal(layout.counts.rejected, 0);
@@ -134,26 +135,28 @@ test("reconstructLayout handles a narrow column that breaks the old bbox-centre 
   }
 });
 
-test("reconstructLayout recovers an interior missed cell but does not invent cells beyond a crop", () => {
+test("reconstructLayout marks an interior hole unknown but does not invent cells beyond a crop", () => {
   const full = radiusCells(4);
   const missingCenter = full.filter(([x, y]) => !(x === 0 && y === 0));
   const layout = reconstructLayout(detections(missingCenter), { aspects: ALL_ASPECTS });
   assert.equal(layout.ok, true);
-  assert.equal(layout.counts.recovered, 1);
-  const recovered = layout.cells.find(c => c.state === "recovered");
-  assert.equal(recovered.key, "0,0");
-  assert.equal(toFieldState(layout).recoveredCells.includes("0,0"), true);
+  assert.equal(layout.counts.unknown, 1);
+  const center = layout.cells.find(c => c.key === "0,0");
+  assert.equal(center.state, "unknown");
+  assert.equal(center.cls, null);
+  assert.deepEqual(toFieldState(layout).unknownCells, ["0,0"]);
+  assert.deepEqual(toFieldState(layout).activeCells.sort(), missingCenter.map(String).sort());
 
   const cropCoords = full.filter(([x]) => x >= 0);
   const cropDetections = detections(cropCoords);
   const maxDetectedX = Math.max(...cropDetections.map(d => d.x));
   const crop = reconstructLayout(cropDetections, { aspects: ALL_ASPECTS });
   assert.equal(crop.ok, true);
-  for (const cell of crop.cells.filter(c => c.recovered)) {
+  for (const cell of crop.cells.filter(c => c.state === "unknown")) {
     assert.ok(cell.cx <= maxDetectedX + crop.step * 0.08 + 1);
   }
   const field = toFieldState(crop);
-  assert.ok(field.activeCells.every(key => crop.cells.find(c => c.key === key).state !== "unsupported"));
+  assert.deepEqual(field.activeCells.sort(), crop.detected.map(c => c.key).sort());
 });
 
 test("reconstructLayout keeps unsupported classes as inactive obstacles", () => {
@@ -172,16 +175,37 @@ test("reconstructLayout keeps unsupported classes as inactive obstacles", () => 
   assert.equal(field.aspectCells.some(entry => entry.startsWith("0,0:")), false);
 });
 
-test("reconstructLayout validates minimum input, minimum step and script exclusions", () => {
+test("reconstructLayout validates minimum input, minimum step and script conflicts", () => {
   const few = reconstructLayout(detections([[0, 0], [1, 0], [0, 1]]), { aspects: ALL_ASPECTS });
   assert.equal(few.ok, false);
   const full = detections(radiusCells(4));
   assert.equal(reconstructLayout(full, { aspects: ALL_ASPECTS, minStep: 100 }).ok, false);
-  const withScript = [...detections(radiusCells(4)), ...detections([[0, 0]]).map(d => ({ ...d, cls: "script" }))];
-  const layout = reconstructLayout(withScript, { aspects: ALL_ASPECTS });
+  const layout = reconstructLayout([...full, ...detections([[0, 0]], { cls: "script" })]);
   assert.equal(layout.ok, true);
-  assert.equal(layout.counts.detected, 61);
+  assert.equal(layout.counts.detected, 60);
   assert.equal(layout.merged.length, 61);
+  assert.equal(layout.cells.find(c => c.key === "0,0").state, "blocked");
+  assert.ok(!toFieldState(layout).activeCells.includes("0,0"));
+});
+
+test("R4 holes stay inactive with and without script, peripheral marks do not affect fit", () => {
+  const holes = ["-3,1", "-1,0", "1,-1", "1,1"];
+  const coords = radiusCells(3).filter(p => !holes.includes(String(p)));
+  const base = reconstructLayout(detections(coords));
+  const layout = reconstructLayout([
+    ...detections(coords),
+    ...detections([[1,-1], [4,0], [0,0.45]], { cls: "script" }),
+  ]);
+  assert.equal(layout.radius, 3);
+  assert.deepEqual(layout.origin, base.origin);
+  assert.equal(layout.step, base.step);
+  assert.equal(layout.counts.blocked, 1);
+  assert.deepEqual(toFieldState(base).unknownCells, holes);
+  assert.deepEqual(toFieldState(layout).unknownCells, ["-3,1", "-1,0", "1,1"]);
+  for (const result of [layout, base]) {
+    assert.deepEqual(toFieldState(result).activeCells.sort(), coords.map(String).sort());
+    assert.ok(result.cells.filter(c => holes.includes(c.key)).every(c => !c.detected && c.cls === null));
+  }
 });
 
 function sampleState() {
@@ -189,7 +213,7 @@ function sampleState() {
     ["0,0", { active: true, aspect: "aer", generated: false }],
     ["1,0", { active: true, aspect: null, generated: false }],
     ["0,1", { active: true, aspect: "lux", generated: true }],
-    ["-1,0", { active: true, aspect: null, generated: false, recovered: true }],
+    ["-1,0", { active: false, aspect: null, generated: false, unknown: true }],
     ["0,-1", { active: false, aspect: null, generated: false, unsupported: "astrum" }],
   ]);
   return createFieldState({
@@ -204,7 +228,7 @@ test("state round-trips all cell kinds, blocked aspects and recipe overrides", (
   assert.deepEqual(created.blocked, ["ignis"]);
   assert.deepEqual(created.aspectCells, ["0,0:aer"]);
   assert.deepEqual(created.generatedCells, ["0,1:lux"]);
-  assert.deepEqual(created.recoveredCells, ["-1,0"]);
+  assert.deepEqual(created.unknownCells, ["-1,0"]);
   assert.deepEqual(created.unsupportedCells, ["0,-1:astrum"]);
 
   const parsed = parseFieldState(JSON.stringify(created));
@@ -212,7 +236,7 @@ test("state round-trips all cell kinds, blocked aspects and recipe overrides", (
   const entries = list => list.map(({ key, value }) => `${key}:${value}`);
   assert.deepEqual(entries(parsed.aspectCells), created.aspectCells);
   assert.deepEqual(entries(parsed.generatedCells), created.generatedCells);
-  assert.deepEqual(parsed.recoveredCells, created.recoveredCells);
+  assert.deepEqual(parsed.unknownCells, created.unknownCells);
   assert.deepEqual(entries(parsed.unsupportedCells), created.unsupportedCells);
   assert.deepEqual(parsed.blocked, created.blocked);
   assert.deepEqual(parsed.recipes, created.recipes);
@@ -235,17 +259,26 @@ test("state parses legacy 4.3 documents without inventing recipes or blocked dat
   assert.deepEqual(parsed.blocked, []);
 });
 
-test("state preserves the recovered origin of a solver-generated cell", () => {
-  const cells = new Map([
-    ["0,0", { active: true, aspect: "lux", generated: true, recovered: true }],
-    ["1,0", { active: true, aspect: null, generated: false, recovered: false }],
-  ]);
-  const created = createFieldState({ radius: 2, cells, blocked: [], recipes: {}, currentAspect: "aer" });
-  assert.deepEqual(created.generatedCells, ["0,0:lux"]);
-  assert.deepEqual(created.recoveredCells, ["0,0"]);
-  const parsed = parseFieldState(JSON.stringify(created));
-  assert.deepEqual(parsed.generatedCells, [{ key: "0,0", value: "lux" }]);
-  assert.deepEqual(parsed.recoveredCells, ["0,0"]);
+test("old 5.0 recovered nodes invalidate a solution that crosses a gap", () => {
+  const parsed = parseFieldState({
+    version: "full_aspects_5.0", radius: 2,
+    activeCells: ["-1,0", "0,0", "1,0", "0,1"],
+    aspectCells: ["-1,0:aer", "1,0:ignis"],
+    generatedCells: ["0,0:lux", "0,1:aer"], recoveredCells: ["0,0"],
+  });
+  assert.deepEqual(parsed.activeCells, ["-1,0", "1,0", "0,1"]);
+  assert.deepEqual(parsed.unknownCells, ["0,0"]);
+  assert.deepEqual(parsed.generatedCells, []);
+  assert.deepEqual(parsed.aspectCells.map(c => c.value), ["aer", "ignis"]);
+});
+
+test("imported generated aspects cannot activate a missing position", () => {
+  const parsed = parseFieldState({
+    version: STATE_VERSION, radius: 2, activeCells: ["-1,0", "1,0"],
+    aspectCells: ["-1,0:aer", "1,0:ignis"], generatedCells: ["0,0:lux"],
+  });
+  assert.deepEqual(parsed.activeCells, ["-1,0", "1,0"]);
+  assert.deepEqual(parsed.generatedCells, []);
 });
 
 test("state rejects corrupted, conflicting and out-of-range data", () => {
@@ -254,6 +287,10 @@ test("state rejects corrupted, conflicting and out-of-range data", () => {
     null, 42, "not json",
     { ...valid, version: "other" },
     { ...valid, radius: 4.5 },
+    { ...valid, unknownCells: ["0,0"] },
+    { ...valid, unknownCells: ["0,-1"] },
+    { ...valid, unknownCells: ["-1,0", "-1,0"] },
+    { ...valid, unknownCells: ["0,3"] },
     { ...valid, activeCells: ["9,9"] },
     { ...valid, aspectCells: ["0,0:unknown"] },
     { ...valid, aspectCells: ["0,0:aer", "0,0:aqua"] },
@@ -323,7 +360,7 @@ test("dataset helpers clip boxes and build YOLO-convertible correction records",
     cells: [
       { key: "0,0", x: 0, y: 0, cx: 50, cy: 50, detected: true, cls: "aer" },
       { key: "1,0", x: 1, y: 0, cx: 90, cy: 50, detected: true, cls: "free_hex" },
-      { key: "0,1", x: 0, y: 1, cx: 70, cy: 70, detected: false, state: "recovered" },
+      { key: "0,1", x: 0, y: 1, cx: 70, cy: 70, detected: false, state: "unknown" },
       { key: "0,-1", x: 0, y: -1, cx: 30, cy: 30, detected: false, state: "unsupported" },
       { key: "2,1", x: 2, y: 1, cx: 120, cy: 80, detected: true, cls: "aer" },
     ],
@@ -331,7 +368,7 @@ test("dataset helpers clip boxes and build YOLO-convertible correction records",
   const finalCells = new Map([
     ["0,0", { active: true, aspect: "aer", generated: false }],
     ["1,0", { active: true, aspect: "aqua", generated: false }],
-    ["0,1", { active: true, aspect: null, generated: false, recovered: true }],
+    ["0,1", { active: false, aspect: null, generated: false, unknown: true }],
     ["0,-1", { active: false, aspect: null, generated: false, unsupported: "astrum" }],
     ["2,0", { active: true, aspect: "lux", generated: true }],
     ["2,1", { active: false, aspect: null, generated: false }],
@@ -362,14 +399,13 @@ test("dataset helpers clip boxes and build YOLO-convertible correction records",
   assert.equal(byKey["0,0"].source, "model");
   assert.equal(byKey["1,0"].className, "aqua");
   assert.equal(byKey["1,0"].source, "manual");
-  assert.equal(byKey["0,1"].className, "free_hex");
-  assert.equal(byKey["0,1"].source, "recovered");
+  assert.equal(byKey["0,1"], undefined);
   assert.equal(byKey["0,-1"].className, "astrum");
   assert.equal(byKey["2,0"], undefined);
   assert.deepEqual(record.corrections.removed.map(item => item.key), ["2,1"]);
 
   const yolo = toYoloLabels(record).trim().split("\n");
-  assert.equal(yolo.length, 4);
+  assert.equal(yolo.length, 3);
   for (const line of yolo) {
     const parts = line.split(" ");
     assert.equal(parts.length, 5);
@@ -506,7 +542,24 @@ test("solver-generated aspects do not overwrite original free_hex labels", () =>
   assert.equal(record.corrections.labels.some(label => label.className === "lux"), false);
 });
 
-test("solver-generated aspects preserve recovered free_hex labels", () => {
+test("an active flag alone cannot label an undetected node in the training set", () => {
+  for (const state of ["missing", "unknown", "blocked"]) {
+    const cell = { key: "0,0", x: 0, y: 0, cx: 50, cy: 50, detected: false, state, cls: null };
+    const input = {
+      image: { width: 100, height: 100 }, classes: ["free_hex", "lux"],
+      layout: { step: 20, cells: [cell] },
+      finalCells: new Map([[cell.key, { active: true, generated: true, aspect: "lux" }]]),
+    };
+    assert.equal(toYoloLabels(buildDatasetRecord(input)), "");
+    const manualActivations = new Set([cell.key]);
+    const record = buildDatasetRecord({ ...input, manualActivations });
+    assert.deepEqual(record.corrections.labels.map(l => [l.className, l.source]), [["free_hex", "manual"]]);
+    input.finalCells.get(cell.key).active = false;
+    assert.equal(toYoloLabels(buildDatasetRecord({ ...input, manualActivations })), "");
+  }
+});
+
+test("legacy recovered nodes never become free_hex labels, even with generated aspects", () => {
   const classes = ["aer", "free_hex", "lux"];
   const layout = {
     step: 20,
@@ -548,8 +601,8 @@ test("solver-generated aspects preserve recovered free_hex labels", () => {
   const beforeLabels = Object.fromEntries(before.corrections.labels.map(label => [label.key, label]));
   const afterLabels = Object.fromEntries(after.corrections.labels.map(label => [label.key, label]));
   assert.deepEqual(afterLabels["0,0"], beforeLabels["0,0"]);
-  assert.equal(afterLabels["0,0"].className, "free_hex");
-  assert.equal(afterLabels["0,0"].source, "recovered");
+  assert.equal(afterLabels["0,0"], undefined);
+  assert.ok(!toYoloLabels(after).split("\n").some(line => line.startsWith("1 ")));
   assert.equal(afterLabels["-1,0"].className, "aer");
   assert.equal(afterLabels["-1,0"].source, "model");
   assert.equal(afterLabels["1,0"].className, "lux");

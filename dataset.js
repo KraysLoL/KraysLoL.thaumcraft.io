@@ -31,7 +31,7 @@ function formatNumber(value) {
 // base64 so one file can later be converted to YOLO images/labels without a server.
 export function buildDatasetRecord({
   image, classes, model, recognition, initialDetections = [],
-  layout, finalCells, notes = "",
+  layout, finalCells, manualActivations = new Set(), notes = "",
 }) {
   const classIds = new Map(classes.map((name, index) => [name, index]));
   const { width, height } = image;
@@ -72,19 +72,20 @@ export function buildDatasetRecord({
   const correctedKeys = new Set();
   for (const [key, cell] of finalCells) {
     const geometry = cellsByKey.get(key);
-    if (!geometry) continue;
+    if (!geometry || cell.unknown || cell.recovered) continue;
     const detected = detectedByKey.get(key);
     let className = null, source = "manual";
-    if (cell.active) {
-      // The solver only fills free cells and preserves their recovered flag.
+    if (cell.active && !cell.unsupported) {
+      // Neither an active flag nor a solver result proves a cell existed.
+      if (!detected && !manualActivations.has(key)) continue;
+      // Generated aspects describe the solution, not the source image.
       const aspect = cell.generated ? null : cell.aspect;
       className = aspect ?? "free_hex";
-      if (!aspect && cell.recovered) source = "recovered";
     } else if (!cell.aspect && cell.unsupported) {
       className = cell.unsupported;
     }
     if (!className || !classIds.has(className)) continue;
-    if (source !== "recovered" && detected && detected.cls === className) source = "model";
+    if (detected?.cls === className) source = "model";
 
     let pixelBox = null;
     if (source === "model" && detected) {

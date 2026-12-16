@@ -234,7 +234,7 @@ export function drawRecognition(result, overlayCanvas, threshold) {
     const label = `${item.name} ${(item.score * 100).toFixed(1)}%`;
     context.fillText(label, item.box.x * preview.scale, Math.max(12, item.box.y * preview.scale - 4));
   }
-  const cells = items.filter(item => item.name !== "script").map(item => ({
+  const cells = items.map(item => ({
     x: item.center.x, y: item.center.y, w: item.box.w, h: item.box.h,
     cls: item.name, score: item.score,
   }));

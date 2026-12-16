@@ -84,6 +84,7 @@ def check_ui(page, url):
     solved = export_state(page)
     assert solved["aspectCells"] == ["-1,0:aer", "1,0:ignis"], solved
     assert solved["generatedCells"] == ["0,0:lux"], solved
+    assert solved["unknownCells"] == []
     page.click("#clearBtn")
     assert not export_state(page)["aspectCells"]
     page.set_input_files("#uploadAspects", {"name":"bad.png","mimeType":"image/png","buffer":b"bad"})
@@ -159,10 +160,13 @@ ORT_FIXTURE = """
             if (Math.abs(x + y) > 2) continue;
             const key = x + ',' + y;
             const names = {'-1,0': 'aer', '1,0': 'ignis', '0,1': 'terra', '2,0': classes[0]};
+            // Break every route across column zero. Only the center is
+            // uncertain, the rest are script or unsupported obstacles.
+            if (missCenter && x === 0 && y !== 0) names[key] = y === -1 ? 'script' : classes[0];
             if (key === '0,0' && centerClass) names[key] = centerClass;
             detections.push([320 + 45 * x, 320 + Math.sqrt(3) * 30 * (y + x / 2),
                              24, 24, classes.indexOf(names[key] || 'free_hex'),
-                             key === '0,1' || (missCenter && key === '0,0') ? 0.6 : 0.95]);
+                             key === (missCenter ? '0,0' : '0,1') ? 0.6 : 0.95]);
         }
     }
     const count = detections.length;
@@ -228,8 +232,35 @@ def right_click_cell(page, x, y):
     page.locator("#hexCanvas").click(position=cell_position(page, x, y), button="right")
 
 
+def check_automatic_ocr(page, url):
+    open_app(page, url)
+    install_ocr_fixture(page)
+    before = export_state(page)
+    page.click("#testR3")
+    page.wait_for_function("ocrFixture.calls === 1")
+    page.evaluate("ocrFixture.release()")
+    expect(page.locator("#status")).to_contain_text("Исследование применено")
+    expect(page.locator("#recognitionControls")).to_be_hidden()
+    first = export_state(page)
+    assert "0,1:terra" in first["aspectCells"]
+    page.locator("#conf").fill("0.8")
+    updated = export_state(page)
+    assert "0,1" not in updated["activeCells"]
+    assert page.evaluate("ocrFixture.calls") == 1
+    page.click("#undoBtn")
+    assert export_state(page) == first
+    page.click("#undoBtn")
+    assert export_state(page) == before
+    page.click("#redoBtn")
+    page.click("#redoBtn")
+    assert export_state(page) == updated
+    tap_cell(page, 0, 1)
+    assert "0,1" in export_state(page)["activeCells"]
+
+
 def check_ocr_regressions(page, url):
     open_app(page, url)
+    page.check('#manualPreview')
     classes = install_ocr_fixture(page)
 
     page.click("#testR3")
@@ -260,6 +291,7 @@ def check_ocr_regressions(page, url):
     assert applied["aspectCells"] == ["-1,0:aer", "1,0:ignis"], applied
     assert applied["unsupportedCells"] == [f"2,0:{classes[0]}"], applied
     assert "0,0" in applied["activeCells"]
+    assert applied["unknownCells"] == ["0,1"] and "0,1" not in applied["activeCells"]
     assert page.evaluate("ocrFixture.calls") == 2
 
     page.click("#datasetPanel summary")
@@ -273,6 +305,7 @@ def check_ocr_regressions(page, url):
     labels = dataset_labels(original)
     assert labels["2,0"]["pixelBox"] == zero[0]["pixelBox"]
     assert labels["0,0"]["className"] == "free_hex"
+    assert "0,1" not in labels
 
     # Remove an outer free cell by hand and verify the downloaded correction.
     tap_cell(page, 0, -2)
@@ -297,6 +330,7 @@ def check_ocr_regressions(page, url):
     solved = export_state(page)
     assert solved["generatedCells"] == ["0,0:lux"], solved
     assert solved["aspectCells"] == applied["aspectCells"]
+    assert solved["unknownCells"] == ["0,1"]
     assert download_dataset(page)["corrections"] == corrected["corrections"]
     wait_for_autosave(page, solved)
     page.reload()
@@ -307,6 +341,7 @@ def check_ocr_regressions(page, url):
 
 def check_recovered_label(page, url):
     open_app(page, url)
+    page.check('#manualPreview')
     install_ocr_fixture(page, miss_center=True)
     page.locator("#conf").fill("0.8")
     page.click("#testR3")
@@ -314,48 +349,51 @@ def check_recovered_label(page, url):
     page.evaluate("ocrFixture.release()")
     wait_for_preview(page)
     page.click("#applyRecognitionBtn")
-    assert "0,0" in export_state(page)["recoveredCells"]
+    applied = export_state(page)
+    assert applied["unknownCells"] == ["0,0"], applied
+    assert all(not key.startswith("0,") for key in applied["activeCells"])
     page.click("#datasetPanel summary")
-    before = dataset_labels(download_dataset(page))["0,0"]
-    assert (before["className"], before["source"]) == ("free_hex", "recovered"), before
-    page.click("#calculateBtn")
-    expect(page.locator("#status")).to_contain_text("Сеть построена.")
-    assert export_state(page)["generatedCells"] == ["0,0:lux"]
-    after = dataset_labels(download_dataset(page)).get("0,0")
-    assert after == before, f"Recovered label at 0,0 changed after solve: {before} -> {after}"
-
-    page.click("#clearBtn")
-    cleared = export_state(page)
-    assert "0,0" in cleared["recoveredCells"], cleared
-    assert cleared["generatedCells"] == [], cleared
-    after_clear = dataset_labels(download_dataset(page)).get("0,0")
-    assert after_clear == before, f"Recovered label at 0,0 changed after clear: {before} -> {after_clear}"
-
-    # Undo/redo across the solved snapshot keeps the recovered origin too.
-    page.click("#undoBtn")
-    assert export_state(page)["generatedCells"] == ["0,0:lux"]
-    page.click("#redoBtn")
-    assert export_state(page)["recoveredCells"] == cleared["recoveredCells"]
-
-    for key, aspect in [((-1, 0), "aer"), ((1, 0), "ignis")]:
-        page.click(f".aspect-item[data-aspect={aspect}]")
-        right_click_cell(page, *key)
-    page.click("#calculateBtn")
-    expect(page.locator("#status")).to_contain_text("Сеть построена.")
-    assert export_state(page)["generatedCells"] == ["0,0:lux"]
-    assert dataset_labels(download_dataset(page))["0,0"] == before
-
-    # A real manual correction overrides the recovered origin.
-    page.click(".aspect-item[data-aspect=aer]")
+    labels = dataset_labels(download_dataset(page))
+    assert "0,0" not in labels and "0,-1" not in labels
     right_click_cell(page, 0, 0)
-    manual = export_state(page)
-    assert "0,0" not in manual["recoveredCells"], manual
-    assert "0,0:aer" in manual["aspectCells"], manual
+    assert export_state(page) == applied
+    page.click("#calculateBtn")
+    expect(page.locator("#status")).to_contain_text("Не подключено: 1")
+    assert export_state(page) == applied
+    assert dataset_labels(download_dataset(page)) == labels
     page.click("#clearBtn")
-    manual_clear = export_state(page)
-    assert "0,0" not in manual_clear["recoveredCells"], manual_clear
-    manual_label = dataset_labels(download_dataset(page)).get("0,0")
-    assert (manual_label["className"], manual_label["source"]) == ("free_hex", "manual"), manual_label
+    assert export_state(page)["unknownCells"] == ["0,0"]
+    assert "0,0" not in dataset_labels(download_dataset(page))
+    page.click("#undoBtn")
+    assert export_state(page) == applied
+
+    tap_cell(page, 0, 0)
+    confirmed = export_state(page)
+    assert confirmed["unknownCells"] == [] and "0,0" in confirmed["activeCells"]
+    manual = dataset_labels(download_dataset(page))["0,0"]
+    assert (manual["className"], manual["source"]) == ("free_hex", "manual")
+    page.click("#undoBtn")
+    assert export_state(page) == applied
+    assert dataset_labels(download_dataset(page)) == labels
+    page.click("#redoBtn")
+    assert export_state(page) == confirmed
+    page.click("#calculateBtn")
+    expect(page.locator("#status")).to_contain_text("Сеть построена.")
+    solved = export_state(page)
+    assert solved["generatedCells"] == ["0,0:lux"]
+    assert dataset_labels(download_dataset(page))["0,0"] == manual
+    page.click("#clearBtn")
+    assert dataset_labels(download_dataset(page))["0,0"] == manual
+
+    # A published 5.0 save could contain a solution through a geometric guess.
+    solved.pop("unknownCells")
+    import_state(page, {**solved, "recoveredCells": ["0,0"]})
+    assert export_state(page) == applied
+    wait_for_autosave(page, applied)
+    page.reload()
+    expect(page.locator(".aspect-item img")).to_have_count(57)
+    assert export_state(page) == applied
+    print("Blocked OCR bridge, manual confirmation, dataset, history and legacy migration passed", flush=True)
 
 
 def check_selected_aspect_autosave(page, url):
@@ -378,6 +416,7 @@ def check_selected_aspect_autosave(page, url):
 
 def check_manual_corrected_label(page, url):
     open_app(page, url)
+    page.check("#manualPreview")
     install_ocr_fixture(page, center_class="terra")
     page.locator("#conf").fill("0.8")
     page.click("#testR3")
@@ -477,24 +516,50 @@ def check_manual_corrected_label(page, url):
 def check_onnx(page, url):
     open_app(page, url)
     examples = [
-        (3, 19, ["-2,2:cognitio", "0,-2:fabrico", "2,0:alienis"]),
-        (4, 37, ["-3,3:auram", "-2,-1:permutatio", "2,1:praecantatio", "3,-3:motus"]),
-        (5, 61, ["-4,0:lucrum", "-4,4:fabrico", "0,-4:auram",
-                  "0,4:machina", "4,-4:permutatio", "4,0:cognitio"]),
+        # Missing outlines checked on the source PNGs, independent of detections.
+        (3, set(), ["-2,2:cognitio", "0,-2:fabrico", "2,0:alienis"]),
+        (4, {"-3,1", "-1,0", "1,-1", "1,1"},
+         ["-3,3:auram", "-2,-1:permutatio", "2,1:praecantatio", "3,-3:motus"]),
+        (5, {"-1,1", "-1,3", "0,2", "2,-4", "2,1", "3,0"},
+         ["-4,0:lucrum", "-4,4:fabrico", "0,-4:auram",
+          "0,4:machina", "4,-4:permutatio", "4,0:cognitio"]),
     ]
-    for n, active, aspects in examples:
+    page.click("#datasetPanel summary")
+    for n, holes, aspects in examples:
+        active = {f"{x},{y}" for x in range(1-n, n) for y in range(1-n, n)
+                  if abs(x + y) < n} - holes
         previous = export_state(page)
         page.click(f"#testR{n}")
-        wait_for_preview(page)
-        assert export_state(page) == previous
-        page.click("#applyRecognitionBtn")
+        expect(page.locator("#status")).to_contain_text("Исследование применено", timeout=120_000)
         expect(page.locator("#recognitionControls")).to_be_hidden()
         state = export_state(page)
         assert state["radius"] == n - 1, state
         assert state["aspectCells"] == aspects, state
         assert not state["generatedCells"], state
-        assert len(state["activeCells"]) == active, state
+        assert set(state["activeCells"]) == active, state
+        assert page.inner_text("#activeCount") == str(len(active))
+        scripted = {"1,-1"} if n == 4 else set()
+        assert set(state["unknownCells"]) == holes - scripted, state
+        record = download_dataset(page)
+        labels = dataset_labels(record)
+        assert set(labels) == active
+        expected = dict(entry.split(":") for entry in aspects)
+        for key in active:
+            assert labels[key]["className"] == expected.get(key, "free_hex")
+            assert labels[key]["source"] == "model"
+        page.click("#calculateBtn")
+        expect(page.locator("#calculateBtn")).to_have_text("Построить сеть", timeout=10_000)
+        solved = export_state(page)
+        assert solved["aspectCells"] == aspects
+        assert set(solved["activeCells"]) == active
+        assert solved["unknownCells"] == state["unknownCells"]
+        generated = {entry.split(":")[0] for entry in solved["generatedCells"]}
+        assert generated and generated <= active - set(expected), solved
+        assert dataset_labels(download_dataset(page)) == labels
         if n == 3:
+            # Crossing the OCR session boundary intentionally drops the image.
+            page.click("#undoBtn")
+            assert export_state(page) == state
             page.click("#undoBtn")
             assert export_state(page) == previous
             page.click("#redoBtn")
@@ -502,6 +567,7 @@ def check_onnx(page, url):
         print(f"R{n}: {len(state['activeCells'])} active cells, {state['aspectCells']}", flush=True)
 
     previous = export_state(page)
+    page.check("#manualPreview")
     page.click("#testR3")
     wait_for_preview(page)
     page.click("#cancelRecognitionBtn")
@@ -538,7 +604,7 @@ def main():
     parser.add_argument("--url", default="http://127.0.0.1:8000/")
     parser.add_argument("--onnx", action="store_true")
     parser.add_argument("--recovered-labels", action="store_true",
-                        help="also check the origin of recovered cells across solve and clear")
+                        help="check a blocked bridge, manual confirmation and migration of legacy saves")
     parser.add_argument("--manual-labels", action="store_true",
                         help="also check manual labels across solving, history eviction and OCR changes")
     args = parser.parse_args()
@@ -547,6 +613,7 @@ def main():
         browser = launch_chromium(playwright)
         try:
             run_check(browser, check_ui, url)
+            run_check(browser, check_automatic_ocr, url)
             run_check(browser, check_ocr_regressions, url)
             run_check(browser, check_selected_aspect_autosave, url)
             if args.onnx:

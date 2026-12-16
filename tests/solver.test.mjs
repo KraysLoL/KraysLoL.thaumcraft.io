@@ -4,6 +4,24 @@ import { solve } from "../solver.js";
 
 const directions = [[1, 0], [1, -1], [0, -1], [-1, 0], [-1, 1], [0, 1]];
 
+test("the sole bridge must be confirmed before it can connect two anchors", () => {
+  const grid = new Map([
+    ["-1,0", { active: true, aspect: "aer" }],
+    ["1,0", { active: true, aspect: "ignis" }],
+  ]);
+  const input = { grid, directions, blocked: new Set() };
+  for (const cell of [null, { active: false }, { active: false, unknown: true },
+    { active: true, unknown: true }, { active: true, recovered: true },
+    { active: true, unsupported: "astrum" }]) {
+    if (cell) grid.set("0,0", cell);
+    const result = solve(input);
+    assert.equal(result.remaining, 1);
+    assert.equal(result.added.size, 0);
+  }
+  grid.set("0,0", { active: true });
+  assert.deepEqual([...solve(input).added], [["0,0", "lux"]]);
+});
+
 function assertCompleteNetwork({ grid, blocked, recipes }, result) {
   const occupied = new Map([...grid].filter(([, cell]) => cell.active && cell.aspect && !cell.generated)
     .map(([key, cell]) => [key, cell.aspect]));

@@ -54,6 +54,7 @@ export function parseFieldState(input, { aspects = ALL_ASPECTS } = {}) {
   if (!Array.isArray(data.activeCells) || data.activeCells.length > MAX_ITEMS ||
       !Array.isArray(data.aspectCells ?? []) || (data.aspectCells ?? []).length > MAX_ITEMS ||
       !Array.isArray(data.generatedCells ?? []) || (data.generatedCells ?? []).length > MAX_ITEMS ||
+      !Array.isArray(data.unknownCells ?? []) || (data.unknownCells ?? []).length > MAX_ITEMS ||
       !Array.isArray(data.recoveredCells ?? []) || (data.recoveredCells ?? []).length > MAX_ITEMS ||
       !Array.isArray(data.unsupportedCells ?? []) || (data.unsupportedCells ?? []).length > MAX_ITEMS) {
     throw new Error("Списки клеток имеют неверный формат");
@@ -82,27 +83,25 @@ export function parseFieldState(input, { aspects = ALL_ASPECTS } = {}) {
     if (!knownAspects.has(value)) throw new Error("Неизвестный аспект: " + value);
     active.add(key);
   }
-  const generatedCells = parseEntries(data.generatedCells ?? [], "generatedCells");
+  let generatedCells = parseEntries(data.generatedCells ?? [], "generatedCells");
   for (const { key, value } of generatedCells) {
     takePlacement(key, key);
     if (!knownAspects.has(value)) throw new Error("Неизвестный сгенерированный аспект: " + value);
-    active.add(key);
   }
-  const recoveredCells = (data.recoveredCells ?? []).filter(entry => {
-    if (typeof entry !== "string") throw new Error("Неверная запись в recoveredCells");
-    return true;
-  });
-  const recoveredSet = new Set();
-  for (const key of recoveredCells) {
-    if (!validKey(key) || recoveredSet.has(key)) {
+  // Published 5.0 snapshots marked geometric guesses active and sometimes
+  // routed a chain through them. Discard that solution, keeping fixed anchors.
+  const unknown = new Set();
+  for (const key of [...(data.unknownCells ?? []), ...(data.recoveredCells ?? [])]) {
+    if (!validKey(key) || unknown.has(key) || aspectCells.some(a => a.key === key)) {
       throw new Error("Конфликт или неверная координата: " + key);
     }
-    recoveredSet.add(key);
-    active.add(key);
+    unknown.add(key);
+    active.delete(key);
   }
+  if (generatedCells.some(cell => !active.has(cell.key))) generatedCells = [];
   const unsupportedCells = parseEntries(data.unsupportedCells ?? [], "unsupportedCells");
   for (const { key, value } of unsupportedCells) {
-    if (recoveredSet.has(key)) throw new Error("Конфликт или неверная координата: " + key);
+    if (unknown.has(key)) throw new Error("Конфликт или неверная координата: " + key);
     takePlacement(key, key);
     if (!CLASS_PATTERN.test(value) || knownAspects.has(value) || value === "free_hex" || value === "script") {
       throw new Error("Недопустимый класс объекта: " + value);
@@ -138,28 +137,34 @@ export function parseFieldState(input, { aspects = ALL_ASPECTS } = {}) {
     ? data.currentAspect : null;
   return {
     version: data.version, radius, activeCells: [...active],
-    aspectCells, generatedCells, recoveredCells, unsupportedCells,
+    aspectCells, generatedCells, unknownCells: [...unknown], unsupportedCells,
     blocked: [...new Set(blocked)], blockedPresent: data.blocked !== undefined,
     recipes, recipesPresent: hasRecipes, currentAspect,
   };
 }
 
 export function createFieldState({ radius, cells, blocked = [], recipes = {}, currentAspect = null }) {
-  const activeCells = [], aspectCells = [], generatedCells = [], recoveredCells = [], unsupportedCells = [];
+  const activeCells = [], aspectCells = [], generatedCells = [], unknownCells = [], unsupportedCells = [];
   for (const [key, cell] of cells) {
-    if (cell.active) activeCells.push(key);
-    if (cell.active && cell.recovered) recoveredCells.push(key);
+    if (cell.unknown || cell.recovered) {
+      unknownCells.push(key);
+      continue;
+    }
+    if (cell.unsupported) {
+      unsupportedCells.push(`${key}:${cell.unsupported}`);
+      continue;
+    }
+    if (!cell.active) continue;
+    activeCells.push(key);
     if (cell.aspect) {
       const entry = `${key}:${cell.aspect}`;
       if (cell.generated) generatedCells.push(entry);
       else aspectCells.push(entry);
-    } else if (cell.unsupported && !cell.active) {
-      unsupportedCells.push(`${key}:${cell.unsupported}`);
     }
   }
   return {
     version: STATE_VERSION, radius, activeCells, aspectCells, generatedCells,
-    recoveredCells, unsupportedCells, blocked: [...new Set(blocked)],
+    unknownCells, unsupportedCells, blocked: [...new Set(blocked)],
     recipes, ...(currentAspect ? { currentAspect } : {}),
   };
 }

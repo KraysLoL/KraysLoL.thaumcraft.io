@@ -216,16 +216,20 @@ const STRATEGIES = [
   { start: "rotate", offset: 2, pair: "nearest", backtrack: MAX_BACKTRACKS },
 ];
 
+function isPlayable(cell) {
+  return cell?.active === true && !cell.unknown && !cell.recovered && !cell.unsupported;
+}
+
 export function solve({ grid, blocked, directions, recipes = ASPECT_RECIPES }, progress = () => {}) {
   const startedAt = performance.now();
   const deadline = startedAt + SEARCH_LIMIT_MS;
   const graph = buildGraph(recipes);
   const neighbors = new Map(), anchors = [];
   for (const [key, cell] of grid) {
-    if (!cell.active) continue;
+    if (!isPlayable(cell)) continue;
     const [x, y] = key.split(",").map(Number);
     neighbors.set(key, directions.map(([dx, dy]) => `${x+dx},${y+dy}`)
-      .filter(k => grid.get(k)?.active));
+      .filter(k => isPlayable(grid.get(k))));
     if (cell.aspect && !cell.generated) anchors.push({ key, name: cell.aspect, order: anchors.length });
   }
   if (anchors.length < 2) throw new Error("Поставьте хотя бы два аспекта");

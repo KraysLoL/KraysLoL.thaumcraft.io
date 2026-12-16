@@ -270,7 +270,7 @@ const STATE_PRIORITY = { aspect: 3, unsupported: 2, free: 1 };
 
 // Turn final YOLO boxes into a complete R3..R5 layout.
 // Unsupported aspects stay occupied obstacles; missing cells are either
-// recovered as explicitly marked suggestions or left inactive.
+// marked as unknown or left inactive.
 export function reconstructLayout(detections, {
   aspects = [], freeClass = "free_hex", scriptClass = "script",
   maxRadius = 4, minStep = 0,
@@ -305,8 +305,22 @@ export function reconstructLayout(detections, {
   for (const cell of detected.values()) radius = Math.max(radius, axialDistance(cell.x, cell.y));
   radius = Math.min(radius, maxRadius);
 
-  // Only cells surrounded by recognised cells and lying inside their convex hull
-  // are proposed as recovered. This avoids inventing cells beyond a crop.
+  // Script marks also occur outside the board. Only match them after fitting
+  // the grid so they cannot move the origin or enlarge the radius.
+  const scripts = detections.filter(d => validDetection(d) && d.cls === scriptClass);
+  const blocked = new Set();
+  for (const mark of scripts) {
+    const { ax, ay, residual } = assignPoint(mark, fit.origin, fit.step);
+    if (residual > fit.tolerance || axialDistance(ax, ay) > radius) continue;
+    const key = makeKey(ax, ay);
+    // Keep occupied cells, but never trust a conflicting free_hex.
+    const cell = detected.get(key);
+    if (cell && cell.state !== "free") continue;
+    detected.delete(key);
+    blocked.add(key);
+  }
+
+  // The hull only determines where to show a question mark.
   const hull = convexHull([...detected.values()].map(c => ({ x: c.cx, y: c.cy })));
   const cells = new Map(detected);
   const epsilon = Math.max(fit.step * 0.08, 1);
@@ -321,14 +335,9 @@ export function reconstructLayout(detections, {
       for (const [dx, dy] of DIRECTIONS) {
         if (detected.has(makeKey(x + dx, y + dy))) neighbours++;
       }
-      if (neighbours >= 3 && insideConvexPolygon(center, hull, epsilon)) {
-        cells.set(key, {
-          key, x, y, state: "recovered", cls: freeClass, recovered: true,
-          cx: center.x, cy: center.y, detected: false,
-        });
-      } else {
-        cells.set(key, { key, x, y, state: "missing", cls: null, cx: center.x, cy: center.y, detected: false });
-      }
+      const uncertain = neighbours >= 3 && insideConvexPolygon(center, hull, epsilon);
+      const state = blocked.has(key) ? "blocked" : uncertain ? "unknown" : "missing";
+      cells.set(key, { key, x, y, state, cls: null, cx: center.x, cy: center.y, detected: false });
     }
   }
 
@@ -337,7 +346,8 @@ export function reconstructLayout(detections, {
     merged: merged.length, detected: detected.size,
     aspects: list.filter(c => c.state === "aspect").length,
     free: list.filter(c => c.state === "free").length,
-    recovered: list.filter(c => c.state === "recovered").length,
+    unknown: list.filter(c => c.state === "unknown").length,
+    scripts: scripts.length, blocked: blocked.size,
     unsupported: list.filter(c => c.state === "unsupported").length,
     rejected: fit.rejected.length,
   };
@@ -349,19 +359,18 @@ export function reconstructLayout(detections, {
 
 // Convert a reconstruction into the serialisable field-state arrays.
 export function toFieldState(layout) {
-  const activeCells = [], aspectCells = [], recoveredCells = [], unsupportedCells = [];
+  const activeCells = [], aspectCells = [], unknownCells = [], unsupportedCells = [];
   for (const cell of layout.cells) {
-    if (cell.state === "aspect") {
+    if (cell.detected && cell.state === "aspect") {
       activeCells.push(cell.key);
       aspectCells.push(`${cell.key}:${cell.cls}`);
-    } else if (cell.state === "free") {
+    } else if (cell.detected && cell.state === "free") {
       activeCells.push(cell.key);
-    } else if (cell.state === "recovered") {
-      activeCells.push(cell.key);
-      recoveredCells.push(cell.key);
+    } else if (cell.state === "unknown") {
+      unknownCells.push(cell.key);
     } else if (cell.state === "unsupported") {
       unsupportedCells.push(`${cell.key}:${cell.cls}`);
     }
   }
-  return { radius: layout.radius, activeCells, aspectCells, recoveredCells, unsupportedCells };
+  return { radius: layout.radius, activeCells, aspectCells, unknownCells, unsupportedCells };
 }

@@ -31,7 +31,7 @@
       <button id="clearBtn">Очистить аспекты</button>
     </div>
     <output id="status" role="status">Поле готово</output>
-    <small>Проведите по клеткам, чтобы включить или выключить их. Для установки и удаления выберите «Аспекты» или нажмите правую кнопку мыши.</small>
+    <small>В режиме «Клетки» нажмите на пропущенную позицию, если на снимке видна свободная клетка. Для установки и удаления выберите «Аспекты» или нажмите правую кнопку мыши.</small>
   </section>
   <aside>
     <section id="aspects-panel">
@@ -45,6 +45,7 @@
       <input type="file" id="uploadAspects" aria-label="Выберите изображение" accept="image/*">
       <div class="row">Примеры <button id="testR3">R3</button><button id="testR4">R4</button><button id="testR5">R5</button></div>
       <label class="row">Порог <input type="range" id="conf" min="0" max="1" step="0.01" value="0.31"><span id="confv">0.31</span></label>
+      <label><input type="checkbox" id="manualPreview"> Предпросмотр перед применением</label>
       <progress hidden id="busy" aria-label="Распознавание"></progress>
       <div id="recognitionStage" hidden>
         <canvas id="recognitionBase" aria-hidden="true"></canvas>
@@ -56,7 +57,7 @@
           <button id="applyRecognitionBtn" type="button">Применить к полю</button>
           <button id="cancelRecognitionBtn" type="button">Отменить</button>
         </div>
-        <small>Предпросмотр не меняет поле. После применения автоматически восстановленные клетки отмечены оранжевым и доступны для ручной проверки. Неизвестные аспекты остаются неактивными.</small>
+        <small>Предпросмотр не меняет поле. Пропущенные позиции и неизвестные аспекты останутся неактивными.</small>
       </div>
     </details>
     <details>

@@ -4,8 +4,8 @@ import {
   getClassNames, MODEL_INFO, RECOGNITION_CONFIG,
 } from "./detection.js";
 import { ASPECT_RECIPES, ALL_ASPECTS } from "./aspectRecipes.js";
-import { reconstructLayout } from "./lattice.js";
-import { parseFieldState, createFieldState, recipeOverrides } from "./state.js";
+import { reconstructLayout, toFieldState } from "./lattice.js";
+import { STATE_VERSION, parseFieldState, createFieldState, recipeOverrides } from "./state.js";
 import { buildDatasetRecord } from "./dataset.js";
 import {
   createPreviewTimer, isRecognitionStale, resolvePreviewForApply,
@@ -30,6 +30,7 @@ let dragBeforeSnapshot = null;
 let pendingRecognition = null;
 let appliedDatasetContext = null;
 let datasetRequestSeq = 0;
+let automaticRecognition = null;
 const recognitionPreviewTimer = createPreviewTimer();
 
 // ---------- Ресурсы ----------
@@ -153,6 +154,7 @@ function resetHistoryBaseline() {
 }
 
 function clearDatasetContext() {
+  automaticRecognition = null;
   appliedDatasetContext = null;
   if (UI.datasetNotice) UI.datasetNotice.textContent = "";
 }
@@ -177,9 +179,9 @@ function applyParsedState(state, { persistRecipes = true, preserveDataset = fals
   for (const { key, value } of state.generatedCells) {
     Object.assign(gs.get(key), { active: true, aspect: value, generated: true });
   }
-  for (const key of state.recoveredCells) {
+  for (const key of state.unknownCells) {
     const cell = gs.get(key);
-    if (cell) cell.recovered = true;
+    if (cell) cell.unknown = true;
   }
   for (const { key, value } of state.unsupportedCells) {
     Object.assign(gs.get(key), { active: false, aspect: null, generated: false, unsupported: value });
@@ -210,6 +212,7 @@ function restoreAutosave() {
 }
 
 function undo() {
+  automaticRecognition = null;
   if (historyIndex <= 0) return;
   historyIndex--;
   const snapshot = history[historyIndex];
@@ -230,6 +233,7 @@ function undo() {
 }
 
 function redo() {
+  automaticRecognition = null;
   if (historyIndex < 0 || historyIndex >= history.length - 1) return;
   historyIndex++;
   const snapshot = history[historyIndex];
@@ -287,11 +291,10 @@ function refreshUI() {
   }
 }
 
-function clearCell(cell, { keepRecovered = false } = {}) {
+function clearCell(cell) {
   if (!cell) return;
   cell.aspect = null;
   cell.generated = false;
-  if (!keepRecovered) cell.recovered = false;
 }
 
 function resetCell(cell) {
@@ -299,7 +302,7 @@ function resetCell(cell) {
   cell.active = false;
   cell.aspect = null;
   cell.generated = false;
-  cell.recovered = false;
+  cell.unknown = false;
   cell.unsupported = null;
 }
 
@@ -466,7 +469,7 @@ function connectAllAspects() {
     if (data.error) return log(data.error, "error");
     const before = currentSnapshotString();
     currentUsedAspects.clear();
-    forEachCell(cell => { if (cell.generated) clearCell(cell, { keepRecovered: true }); });
+    forEachCell(cell => { if (cell.generated) clearCell(cell); });
     for (const [key, aspect] of data.added) {
       Object.assign(grid.get(key), { aspect, generated: true, unsupported: null });
     }
@@ -485,7 +488,7 @@ function connectAllAspects() {
 
 function clearAllAspects() {
   withHistory(() => {
-    forEachCell(cell => clearCell(cell, { keepRecovered: true }));
+    forEachCell(clearCell);
     currentUsedAspects.clear();
     refreshUI();
   });
@@ -785,7 +788,9 @@ function initMouseControls() {
     const cell = gs.get(key);
     if (currentMode === "activate" && !cell.active) {
       cell.active = true;
+      cell.unknown = false;
       cell.unsupported = null;
+      appliedDatasetContext?.manualActivations.add(key);
       refreshUI();
     } else if (currentMode === "deactivate" && cell.active) {
       cell.active = false;
@@ -812,7 +817,10 @@ function initMouseControls() {
       const cell = gs.get(key);
       currentMode = cell.active ? "deactivate" : "activate";
       dragBeforeSnapshot = currentSnapshotString();
+      // Require a direct tap to confirm a question mark.
+      const confirming = cell.unknown;
       updateCellState(key);
+      if (confirming) currentMode = null;
     }
     e.preventDefault();
   });
@@ -828,7 +836,7 @@ function initMouseControls() {
     if (!hex) return;
 
     const key = `${hex.x},${hex.y}`;
-    updateCellState(key);
+    if (!getGridState()?.get(key)?.unknown) updateCellState(key);
   });
 
   // ========== ПКМ (установка/удаление аспекта в сетке) ==========
@@ -863,7 +871,7 @@ function initMouseControls() {
     }
 
     Object.assign(cell, {
-      aspect: currentAspect, generated: false, recovered: false, unsupported: null,
+      aspect: currentAspect, generated: false, unsupported: null,
     });
     refreshUI();
     log(`📌 Установлен "${cell.aspect}" на (${hex.x},${hex.y})`, "info");
@@ -994,9 +1002,9 @@ function setPreviewVisibility(visible) {
 function layoutSummary(layout, drawnCount) {
   if (!layout?.ok) return layout?.error || "Не удалось восстановить поле.";
   const c = layout.counts;
-  const duplicates = Math.max(0, drawnCount - c.merged);
+  const duplicates = Math.max(0, drawnCount - c.scripts - c.merged);
   return `Объектов: ${drawnCount}, дубликатов объединено: ${duplicates}, клеток: ${c.detected}, ` +
-    `аспектов: ${c.aspects}, свободных: ${c.free}, восстановлено: ${c.recovered}, ` +
+    `аспектов: ${c.aspects}, свободных: ${c.free}, под вопросом: ${c.unknown}, знаков script в поле: ${c.blocked}, ` +
     `неизвестных: ${c.unsupported}, отклонено: ${c.rejected}.`;
 }
 
@@ -1013,11 +1021,11 @@ function updatePendingSummary(prefix = "") {
   const status = $("status");
   if (status) {
     status.textContent = base + warning;
-    status.dataset.type = stale || pending.layout?.counts?.unsupported ? "warn" : "info";
+    status.dataset.type = stale || pending.layout?.counts?.unknown || pending.layout?.counts?.unsupported ? "warn" : "info";
   }
 }
 
-function showRecognitionPreview(announce = false) {
+function showRecognitionPreview(announce = false, autoApply = true) {
   const pending = pendingRecognition;
   if (!pending) return;
   try {
@@ -1030,6 +1038,11 @@ function showRecognitionPreview(announce = false) {
     pending.initialDetections = drawn.detections;
     pending.layout = layout;
     pending.stale = pending.stale || pending.revision !== revision;
+    if (!$("manualPreview").checked) {
+      if (autoApply && layout.ok) applyPendingRecognition();
+      else if (!layout.ok) recogLog(layout.error, true);
+      return;
+    }
     setPreviewVisibility(true);
     updatePendingSummary(layout.ok ? "Предпросмотр: " : "Предпросмотр невозможен: ");
     if (announce) {
@@ -1050,7 +1063,7 @@ function applyPendingRecognition() {
     revision,
     threshold: UI.conf.valueAsNumber,
     refresh: () => {
-      showRecognitionPreview(false);
+      showRecognitionPreview(false, false);
       return pendingRecognition;
     },
   });
@@ -1065,25 +1078,12 @@ function applyPendingRecognition() {
   if (!layout?.ok) return recogLog("Невозможно применить результат: " + (layout?.error || "сетка не восстановлена"), true);
 
   const before = currentSnapshotString();
-  setRadiusInternal(layout.radius);
-  forEachCell(resetCell);
-  const gs = getGridState();
-  for (const item of layout.cells) {
-    const cell = gs.get(item.key);
-    if (!cell) continue;
-    if (item.state === "aspect") {
-      Object.assign(cell, { active: true, aspect: item.cls, generated: false, recovered: false, unsupported: null });
-    } else if (item.state === "free") {
-      Object.assign(cell, { active: true, aspect: null, generated: false, recovered: false, unsupported: null });
-    } else if (item.state === "recovered") {
-      Object.assign(cell, { active: true, aspect: null, generated: false, recovered: true, unsupported: null });
-    } else if (item.state === "unsupported") {
-      Object.assign(cell, { active: false, aspect: null, generated: false, recovered: false, unsupported: item.cls });
-    }
-  }
-  currentUsedAspects.clear();
+  applyParsedState(parseFieldState({ version: STATE_VERSION, ...toFieldState(layout) }));
   appliedDatasetContext = {
     id: Symbol(),
+    // Undo restores active/unknown flags. An undetected position can only
+    // have been active in this session after an explicit user action.
+    manualActivations: new Set(),
     result: pending.result,
     layout,
     fileName: pending.fileName,
@@ -1100,15 +1100,19 @@ function applyPendingRecognition() {
   setPreviewVisibility(false);
   recordSnapshot(before);
   refreshUI();
+  if (!$("manualPreview").checked) {
+    const { token, result, fileName } = pending;
+    automaticRecognition = { token, result, fileName };
+  }
   const c = layout.counts;
   if (UI.datasetNotice) UI.datasetNotice.textContent = "";
   const notice = [
     `📥 Исследование применено · R${layout.radius + 1}`,
     `клеток ${c.detected}`, `аспектов ${c.aspects}`, `свободных ${c.free}`,
-    c.recovered ? `восстановлено ${c.recovered} (проверьте оранжевые клетки)` : "",
+    c.unknown ? `пропусков внутри поля: ${c.unknown}` : "",
     c.unsupported ? `неизвестных оставлено неактивными: ${c.unsupported}` : "",
   ].filter(Boolean).join(" · ");
-  log(notice + ". Исправления можно сохранить в датасет.", c.recovered || c.unsupported ? "warn" : "success");
+  log(notice + ". Исправления можно сохранить в датасет.", c.unknown || c.unsupported ? "warn" : "success");
 }
 
 function cancelPendingRecognition() {
@@ -1151,6 +1155,7 @@ function saveDatasetExample() {
       initialDetections,
       layout,
       finalCells: gs,
+      manualActivations: appliedDatasetContext.manualActivations,
     });
     const blob = new Blob([JSON.stringify(record, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -1173,9 +1178,10 @@ function saveDatasetExample() {
 
 // ---------- Привязка YOLO UI (без ReferenceError, если элементов нет) ----------
 function initYOLOUI() {
-  const inputs = [UI.uploadAspects, $("testR3"), $("testR4"), $("testR5"), UI.conf];
+  const inputs = [$("manualPreview"), UI.uploadAspects, $("testR3"), $("testR4"), $("testR5"), UI.conf];
   async function loadImage(src, revoke = false, fileName = "recognition.png") {
     const token = ++datasetRequestSeq;
+    automaticRecognition = null;
     recognitionPreviewTimer.cancel();
     pendingRecognition = null;
     setPreviewVisibility(false);
@@ -1202,7 +1208,9 @@ function initYOLOUI() {
         token, result, revision: expectedRevision, stale: false, fileName,
         layout: null, drawn: null, initialDetections: [],
       };
+      if (!$("manualPreview").checked) automaticRecognition = { token, result, fileName };
       showRecognitionPreview(true);
+      if (!$("manualPreview").checked) pendingRecognition = null;
     } catch (e) {
       if (token === datasetRequestSeq) recogLog(e.message, true);
     } finally {
@@ -1218,8 +1226,24 @@ function initYOLOUI() {
     const conf = UI.conf.valueAsNumber;
     UI.confv.textContent = conf.toFixed(2);
     recognitionPreviewTimer.cancel();
-    if (pendingRecognition) {
+    if (!$("manualPreview").checked && automaticRecognition) {
+      pendingRecognition = { ...automaticRecognition, revision, stale: false };
+      showRecognitionPreview();
+      // A threshold with too few detections leaves the last valid field intact.
+      pendingRecognition = null;
+    } else if (pendingRecognition) {
       recognitionPreviewTimer.schedule(() => showRecognitionPreview(false));
+    }
+  };
+  $("manualPreview").onchange = () => {
+    if ($("manualPreview").checked) {
+      if (automaticRecognition) {
+        pendingRecognition = { ...automaticRecognition, revision, stale: false };
+        showRecognitionPreview();
+      }
+    } else if (pendingRecognition) {
+      setPreviewVisibility(false);
+      applyPendingRecognition();
     }
   };
   UI.applyRecognitionBtn.onclick = applyPendingRecognition;
@@ -1259,7 +1283,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   let recipeEditBefore = null;
   recipesAPI = initRecipes(message => {
-    forEachCell(cell => { if (cell.generated) clearCell(cell, { keepRecovered: true }); });
+    forEachCell(cell => { if (cell.generated) clearCell(cell); });
     currentUsedAspects.clear();
     refreshUI();
     recordSnapshot(recipeEditBefore);
