@@ -1,61 +1,12 @@
-// app.js — ПОЛНОСТЬЮ исправленная и ОПТИМИЗИРОВАННАЯ версия (без изменения логики)
-// ВАЖНО: этот файл должен подключаться как type="module" (иначе import не сработает)
-
-// ---------- Импорты (ДОЛЖНЫ быть в самом верху модуля) ----------
-import { FULL_ASPECT_RECIPES, ASPECT_RECIPES, ALL_ASPECTS } from "./aspectRecipes.js";
+import { initYOLO, infer, renderRecognition } from "./detection.js";
+import { ASPECT_RECIPES, ALL_ASPECTS } from "./aspectRecipes.js";
 window.ASPECT_RECIPES = ASPECT_RECIPES;
 
-// =========================================================
-// CONFIG / CACHE / UI HELPERS
-// =========================================================
-
-const CONFIG = Object.freeze({
-  // Поиск цепочки аспектов
-  CHAIN_MAX_QUEUE: 30000,
-
-  // Поиск пути по клеткам
-  PATH_MAX_QUEUE: 10000,
-
-  // connectAllAspects лимиты
-  MAX_ITERATIONS: 100,
-  MAX_LENGTH_OFFSET_CAP: 25,
-  MAX_WORK_TIME_MS: 3000,
-
-  // Таблица аспектов
-  COLUMN_SIZE: 5,
-
-  // Позиционирование панели
-  TABLE_CELL_WIDTH: 68,
-  TABLE_ROW_HEIGHT: 60,
-  TABLE_GAP_SIZE: 8,
-  TABLE_ROWS: 5,
-
-  // scheduleTableRefresh тайминги
-  TABLE_REFRESH_DELAY_MS: 50,
-  POSITION_DELAY_MS: 10,
-
-  // YOLO
-  YOLO_INPUT: 640,
-  YOLO_IOU: 0.45,
-  YOLO_MAX_DETECTIONS: 300,
-  YOLO_DEFAULT_CONF: 0.31,
-});
-
-const cache = {
-  chain: new Map(),
-  connection: new Map(),
-  clearAll() {
-    this.chain.clear();
-    this.connection.clear();
-  },
-};
-
-// ---------- Глобальные/локальные состояния UI ----------
-let currentUsedAspects = new Set();
-let currentUserAspects = new Set();
+const currentUsedAspects = new Set();
+let revision = 0;
 
 // Блокировка аспектов (ПКМ по аспекту в таблице аспектов)
-let blockedAspects = new Set();
+const blockedAspects = new Set();
 
 // ---------- Ресурсы ----------
 // aspectImages должен быть общим для grid.js (отрисовка сетки) и app.js (таблица/селект)
@@ -70,42 +21,12 @@ let currentRadius = typeof window.currentRadius === "number" ? window.currentRad
 
 // ---------- Кэш DOM ----------
 const $ = (id) => document.getElementById(id);
-const UI = {
-  // будет заполнено в initUIRefs()
-  log: null,
-  canvas: null,
-
-  radiusInput: null,
-
-  aspectsGrid: null,
-  aspectsPanel: null,
-
-  selectTrigger: null,
-  selectDropdown: null,
-  selectedText: null,
-  selectedIcon: null,
-
-  exportText: null,
-  exportArea: null,
-  importText: null,
-
-  tooltip: null, // aspect-tooltip (на canvas)
-  globalTooltip: null, // global-tooltip (на таблице)
-
-  // YOLO
-  conf: null,
-  confv: null,
-  clearRecognitionLog: null,
-  uploadAspects: null,
-  recognitionCanvas: null,
-};
+const UI = {};
 
 function initUIRefs() {
   UI.log = $("log");
-  UI.radiusInput = $("radiusInput");
 
   UI.aspectsGrid = $("aspects-grid");
-  UI.aspectsPanel = $("aspects-panel");
 
   UI.selectTrigger = $("selectTrigger");
   UI.selectDropdown = $("selectDropdown");
@@ -147,9 +68,11 @@ function safeCall(fnName, ...args) {
 // COMMON HELPERS (refresh / cell ops / iteration)
 // =========================================================
 
-function refreshUI(refreshTable = true) {
+function refreshUI() {
+  revision++;
+  cancelSearch();
   safeCall("redraw");
-  if (refreshTable) scheduleTableRefresh();
+  scheduleTableRefresh();
 }
 
 function clearCell(cell) {
@@ -182,14 +105,6 @@ function forEachUserAspectCell(callback) {
   if (!gs) return;
   for (const cell of gs.values()) {
     if (cell.aspect && !cell.generated) callback(cell);
-  }
-}
-
-function forEachPlacedAspect(callback) {
-  const gs = getGridState();
-  if (!gs) return;
-  for (const [key, cell] of gs) {
-    if (cell.aspect && !cell.generated) callback(key, cell);
   }
 }
 
@@ -243,8 +158,11 @@ function log(msg, type = "info") {
     console.log(`[${type}] ${msg}`);
     return;
   }
+  $("status").textContent = msg;
+  $("status").dataset.type = type;
   UI.log.appendChild(createLogElement(msg, type));
-  UI.log.scrollTop = UI.log.scrollHeight;
+  while (UI.log.childElementCount > 100) UI.log.firstElementChild.remove();
+  requestAnimationFrame(() => { UI.log.scrollTop = UI.log.scrollHeight; });
 }
 
 // =========================================================
@@ -253,6 +171,7 @@ function log(msg, type = "info") {
 
 function setCurrentAspect(aspect, { closeDropdown = true, logPickFromTable = false } = {}) {
   currentAspect = aspect;
+  scheduleTableRefresh();
 
   if (UI.selectedText) UI.selectedText.textContent = aspect;
 
@@ -287,388 +206,66 @@ function toggleAspectBlock(aspect) {
     log(`🔒 Заблокирован аспект "${aspect}" (автопостроение запрет)`, "info");
   }
 
-  // очищаем кэш цепочек, т.к. изменились ограничения
-  cache.chain.clear();
-
+  cancelSearch();
   updateAspectsTable();
 }
 
-// =========================================================
-// ASPECT GRAPH / CHAIN / PATHFINDING (логика без изменений)
-// =========================================================
-
-function buildAspectGraph() {
-  const graph = {};
-  for (const [asp, deps] of Object.entries(ASPECT_RECIPES)) {
-    if (!graph[asp]) graph[asp] = new Set();
-    for (const dep of deps) {
-      if (!graph[dep]) graph[dep] = new Set();
-      graph[asp].add(dep);
-      graph[dep].add(asp);
-    }
-  }
-  const result = {};
-  for (const [k, v] of Object.entries(graph)) result[k] = [...v];
-  return result;
+let worker;
+function cancelSearch() {
+  if (!worker) return;
+  worker.onmessage = worker.onerror = null;
+  worker.terminate();
+  worker = null;
+  $("calculateBtn").textContent = "Построить сеть";
 }
-
-/**
- * Поиск цепочки аспектов длиной exactLength (число рёбер),
- * с учётом blockedAspects: заблокированные НЕ могут быть использованы
- * как промежуточные аспекты, но могут быть старт/финиш (если пользователь их поставил).
- */
-function findAspectChainOfLength(startAsp, endAsp, exactLength, graph) {
-  if (exactLength === 0 && startAsp === endAsp) return [startAsp];
-
-  const cacheKey = `${startAsp}|${endAsp}|${exactLength}|blk:${[...blockedAspects].sort().join(",")}`;
-  if (cache.chain.has(cacheKey)) return cache.chain.get(cacheKey);
-
-  const queue = [{ node: startAsp, path: [startAsp], depth: 0 }];
-  const visited = new Set();
-  let head = 0;
-
-  while (head < queue.length && head < CONFIG.CHAIN_MAX_QUEUE) {
-    const cur = queue[head++];
-    const state = `${cur.node}|${cur.depth}`;
-    if (visited.has(state)) continue;
-    visited.add(state);
-
-    if (cur.depth === exactLength && cur.node === endAsp) {
-      cache.chain.set(cacheKey, cur.path);
-      return cur.path;
-    }
-
-    if (cur.depth >= exactLength) continue;
-
-    const neighbors = graph[cur.node] || [];
-    for (const nb of neighbors) {
-      const nextDepth = cur.depth + 1;
-
-      // Блокировка аспектов:
-      // запрещаем использовать заблокированный аспект как промежуточный (не последний в цепочке),
-      // но разрешаем, если это endAsp, либо если глубина уже финальная.
-      const isIntermediate = nextDepth < exactLength; // ещё не дошли до конца
-      if (isIntermediate && blockedAspects.has(nb)) continue;
-
-      queue.push({
-        node: nb,
-        depth: nextDepth,
-        path: [...cur.path, nb],
-      });
-    }
-  }
-
-  cache.chain.set(cacheKey, null);
-  return null;
-}
-
-// ---------- Поиск пути по клеткам ----------
-function findPathOfExactLength(startKey, endKey, exactEdges) {
-  const gridState = getGridState();
-  if (!gridState) return null;
-
-  if (exactEdges === 0 && startKey === endKey) return [startKey];
-
-  const cacheKey = `${startKey}|${endKey}|${exactEdges}`;
-  if (cache.connection.has(cacheKey)) return cache.connection.get(cacheKey);
-
-  const queue = [{ key: startKey, path: [startKey] }];
-  let head = 0;
-
-  while (head < queue.length && head < CONFIG.PATH_MAX_QUEUE) {
-    const cur = queue[head++];
-    const depth = cur.path.length - 1;
-
-    if (depth === exactEdges && cur.key === endKey) {
-      cache.connection.set(cacheKey, cur.path);
-      return cur.path;
-    }
-
-    if (depth >= exactEdges) continue;
-
-    const [x, y] = cur.key.split(",").map(Number);
-
-    // getNeighbors должен быть глобальным (из grid.js)
-    const neighbors = safeCall("getNeighbors", x, y) || [];
-    for (const [dx, dy] of neighbors) {
-      const nKey = `${x + dx},${y + dy}`;
-
-      if (!gridState.has(nKey)) continue;
-      const cell = gridState.get(nKey);
-
-      if (!cell.active && nKey !== endKey) continue;
-
-      // нельзя проходить сквозь "фиксированные" (пользовательские) аспекты, если это не цель
-      if (cell.aspect && !cell.generated && nKey !== endKey) continue;
-
-      // только локальная защита от циклов
-      if (cur.path.includes(nKey)) continue;
-
-      queue.push({ key: nKey, path: [...cur.path, nKey] });
-    }
-  }
-
-  cache.connection.set(cacheKey, null);
-  return null;
-}
-
-function clearPathCache() {
-  cache.connection.clear();
-}
-
-function getGeneratedNeighbors(startKey, maxDepth = 2) {
-  const gridState = getGridState();
-  if (!gridState) return [];
-
-  const result = [];
-  const visited = new Set([startKey]);
-  const queue = [{ key: startKey, depth: 0 }];
-
-  while (queue.length && visited.size < 30) {
-    const cur = queue.shift();
-    if (cur.depth >= maxDepth) continue;
-
-    const [x, y] = cur.key.split(",").map(Number);
-    const neighbors = safeCall("getNeighbors", x, y) || [];
-
-    for (const [dx, dy] of neighbors) {
-      const nk = `${x + dx},${y + dy}`;
-      if (visited.has(nk)) continue;
-      visited.add(nk);
-
-      if (!gridState.has(nk)) continue;
-      const cell = gridState.get(nk);
-      if (!cell.aspect) continue;
-
-      if (cell.generated) result.push(nk);
-
-      queue.push({ key: nk, depth: cur.depth + 1 });
-    }
-  }
-
-  return [...new Set(result)];
-}
-
-function clearUsedAspectsHighlight() {
-  currentUsedAspects.clear();
-  updateAspectsTable();
-}
-
-function addUsedAspects(aspectsList) {
-  if (!aspectsList) return;
-  aspectsList.forEach((aspect) => currentUsedAspects.add(aspect));
-  updateAspectsTable();
-}
-
-function clearGeneratedAspects() {
-  const gridState = getGridState();
-  if (!gridState) return;
-
-  let cleared = 0;
-  forEachCell((cell) => {
-    if (cell.generated) {
-      clearCell(cell);
-      cleared++;
-    }
-  });
-
-  clearUsedAspectsHighlight();
-
-  if (cleared > 0) {
-    refreshUI(true);
-    log(`🧹 Удалено ${cleared} автоматически созданных аспектов.`, "info");
-  }
-}
-
-// =========================================================
-// CORE: CONNECT ALL ASPECTS (логика без изменений)
-// =========================================================
 
 function connectAllAspects() {
-  const gridState = getGridState();
-  if (!gridState) return;
-
-  clearUsedAspectsHighlight();
-  cache.chain.clear();
-  clearPathCache();
-  clearGeneratedAspects();
-
-  const placed = [];
-  forEachPlacedAspect((key, cell) => placed.push({ key, aspect: cell.aspect }));
-
-  if (placed.length < 2) {
-    log("Нужно минимум 2 пользовательских аспекта", "error");
-    return;
+  if (worker) {
+    cancelSearch();
+    return log("Поиск отменён", "warn");
   }
-
-  const aspectGraph = buildAspectGraph();
-  const network = new Set();
-  const remaining = [...placed];
-
-  network.add(remaining[0].key);
-  remaining.shift();
-
-  let totalAdded = 0;
-  const MAX_LENGTH_OFFSET = Math.min(CONFIG.MAX_LENGTH_OFFSET_CAP, gridState.size * 2);
-  let failedAttempts = 0;
-
-  const startedAt = performance.now();
-  let iterationCount = 0;
-
-  while (remaining.length) {
-    iterationCount++;
-
-    if (iterationCount > CONFIG.MAX_ITERATIONS) {
-      log("Поиск остановлен: слишком много итераций", "error");
-      break;
-    }
-
-    if (performance.now() - startedAt > CONFIG.MAX_WORK_TIME_MS) {
-      log("Поиск остановлен: превышено время", "error");
-      break;
-    }
-
-    let best = null;
-    let bestMinDist = Infinity;
-
-    for (const target of remaining) {
-      const candidates = new Set();
-
-      for (const netKey of network) {
-        candidates.add(netKey);
-        const generatedNearby = getGeneratedNeighbors(netKey, 2);
-        for (const nk of generatedNearby) candidates.add(nk);
-      }
-
-      for (const candidate of candidates) {
-        const netCell = gridState.get(candidate);
-        if (!netCell?.aspect) continue;
-
-        // findShortestPath должен быть глобальным (из grid.js)
-        const shortestPath = safeCall("findShortestPath", candidate, target.key);
-        if (!shortestPath) continue;
-
-        const dist = shortestPath.length - 1;
-        if (dist < bestMinDist) {
-          bestMinDist = dist;
-          best = {
-            fromKey: candidate,
-            toKey: target.key,
-            fromAsp: netCell.aspect,
-            toAsp: target.aspect,
-            minDist: dist,
-            shortestPath,
-          };
-        }
-      }
-    }
-
-    if (!best) {
-      log("Нет доступных путей для соединения", "error");
-      break;
-    }
-
-    let finalPath = null;
-    let finalChain = null;
-    let usedLength = -1;
-
-    for (let offset = 0; offset <= MAX_LENGTH_OFFSET; offset++) {
-      const targetLen = best.minDist + offset;
-
-      // Цепочка аспектов — с учётом blockedAspects
-      const chain = findAspectChainOfLength(best.fromAsp, best.toAsp, targetLen, aspectGraph);
-      if (!chain) continue;
-
-      const path = findPathOfExactLength(best.fromKey, best.toKey, targetLen);
-      if (!path) continue;
-
-      finalPath = path;
-      finalChain = chain;
-      usedLength = targetLen;
-      break;
-    }
-
-    if (!finalPath || !finalChain) {
-      log(`Не удалось соединить ${best.fromAsp} → ${best.toAsp}`, "warn");
-      const idx = remaining.findIndex((x) => x.key === best.toKey);
-      if (idx !== -1) {
-        const failedNode = remaining.splice(idx, 1)[0];
-        remaining.push(failedNode);
-      }
-      failedAttempts++;
-      if (failedAttempts > remaining.length * 2) {
-        log("Невозможно достроить единую сеть", "error");
-        break;
-      }
-      continue;
-    }
-
-    failedAttempts = 0;
-    addUsedAspects(finalChain);
-
-    const cells = finalPath.slice(1, -1);
-    const aspects = finalChain.slice(1, -1);
-
-    if (cells.length !== aspects.length) {
-      log(`Ошибка: несовпадение длины (клеток=${cells.length}, аспектов=${aspects.length})`, "error");
-      network.add(best.toKey);
-      remaining.splice(remaining.findIndex((x) => x.key === best.toKey), 1);
-      continue;
-    }
-
-    for (let i = 0; i < cells.length; i++) {
-      const cellKey = cells[i];
-      const cell = gridState.get(cellKey);
-      const asp = aspects[i];
-
-      // КРИТИЧНО: если аспект заблокирован — не ставим его автогенерацией
-      if (blockedAspects.has(asp)) continue;
-
-      if (!cell.aspect) {
-        cell.aspect = asp;
-        cell.generated = true;
-        totalAdded++;
-      } else if (!cell.generated && cell.aspect !== asp) {
-        log(`Конфликт: на ${cellKey} уже есть пользовательский аспект ${cell.aspect}, пропускаем`, "warn");
-        continue;
-      } else if (cell.generated && cell.aspect !== asp) {
-        cell.aspect = asp;
-      }
-    }
-
-    network.add(best.toKey);
-    for (const key of finalPath) network.add(key);
-
-    const targetIndex = remaining.findIndex((x) => x.key === best.toKey);
-    if (targetIndex !== -1) remaining.splice(targetIndex, 1);
-
-    log(`🔗 ${best.fromAsp} → ${best.toAsp} (длина пути ${usedLength} рёбер)`, "info");
+  const grid = getGridState();
+  if (!grid) return;
+  try {
+    worker = new Worker(new URL("./solver-worker.js", import.meta.url), { type: "module" });
+  } catch (error) {
+    return log("Поиск недоступен: " + error.message, "error");
   }
-
-  refreshUI(true);
-  log(`✅ Готово. Добавлено новых аспектов: ${totalAdded}`, "success");
+  revision++;
+  $("calculateBtn").textContent = "Отменить поиск";
+  log("Идёт поиск соединений…");
+  worker.onerror = () => {
+    cancelSearch();
+    log("Ошибка запуска поиска. Обновите страницу.", "error");
+  };
+  worker.onmessage = ({ data }) => {
+    if (data.progress) {
+      $("calculateBtn").textContent = "Отменить поиск · " + data.progress.join("/");
+      return;
+    }
+    cancelSearch();
+    if (data.error) return log(data.error, "error");
+    currentUsedAspects.clear();
+    forEachCell(cell => { if (cell.generated) clearCell(cell); });
+    for (const [key, aspect] of data.added) {
+      Object.assign(grid.get(key), { aspect, generated: true });
+    }
+    for (const aspect of data.used) currentUsedAspects.add(aspect);
+    refreshUI();
+    if (data.remaining) {
+      const reason = data.timedOut ? "Истекло время поиска" : "Сеть построена частично";
+      log(reason + ". Не подключено: " + data.remaining, "warn");
+    } else log("Сеть построена. Добавлено аспектов: " + data.added.size, "success");
+  };
+  worker.postMessage({ grid, blocked: blockedAspects, directions: window.getNeighbors() });
 }
 
 function clearAllAspects() {
-  const gridState = getGridState();
-  if (!gridState) return;
-
-  forEachCell((cell) => {
-    clearCell(cell);
-    cell.active = cell.active; // не меняем активность? исходник очищал всё: aspect + generated, но active не трогал.
-  });
-
-  // В исходнике clearAllAspects очищал и ручные, и автоматические аспекты, НЕ трогая active.
-  // Поэтому оставляем cell.active как есть, выше — не изменяем.
-
-  clearUsedAspectsHighlight();
-  refreshUI(true);
-  log("🧹 Все аспекты (и ручные, и автоматические) удалены.", "info");
+  forEachCell(clearCell);
+  currentUsedAspects.clear();
+  refreshUI();
+  log("Аспекты удалены", "info");
 }
-
-// =========================================================
-// EXPORT / IMPORT (логика без изменений)
-// =========================================================
 
 function exportState() {
   const gridState = getGridState();
@@ -706,58 +303,36 @@ function importState() {
     return;
   }
 
-  let data;
+  if (importText.length > 65536) return log("Слишком большой JSON", "error");
   try {
-    data = JSON.parse(importText);
+    const data = JSON.parse(importText);
+    const { radius = 4, activeCells, aspectCells = [] } = data;
+    if (typeof data.version !== "string" || !data.version.startsWith("full_aspects") ||
+        !Number.isInteger(radius) || radius < 2 || radius > 9 ||
+        !Array.isArray(activeCells) || !Array.isArray(aspectCells)) throw new Error();
+    const valid = key => {
+      if (typeof key !== "string" || !/^-?\d+,-?\d+$/.test(key)) return false;
+      const [x, y] = key.split(",").map(Number);
+      return key === `${x},${y}` && Math.max(Math.abs(x), Math.abs(y), Math.abs(x+y)) <= radius;
+    };
+    if (!activeCells.every(valid)) throw new Error();
+    const placed = new Map();
+    for (const entry of aspectCells) {
+      const [key, aspect, extra] = entry.split(":");
+      if (extra !== undefined || !valid(key) || !ALL_ASPECTS.includes(aspect) || placed.has(key))
+        throw new Error();
+      placed.set(key, aspect);
+    }
+    setRadius(radius);
+    forEachCell(resetCell);
+    for (const key of activeCells) gridState.get(key).active = true;
+    for (const [key, aspect] of placed) Object.assign(gridState.get(key), { active: true, aspect });
   } catch {
-    log("❌ Ошибка парсинга JSON.", "error");
-    return;
+    return log("Проверьте JSON, версию, радиус, координаты и названия аспектов", "error");
   }
 
-  if (!data.version || !data.version.startsWith("full_aspects")) {
-    log("❌ Неподдерживаемая версия данных.", "error");
-    return;
-  }
-
-  const radius = data.radius || 4;
-  if (radius < 2 || radius > 9) {
-    log("❌ Радиус должен быть от 2 до 9.", "error");
-    return;
-  }
-
-  safeCall("generateGrid", radius);
-
-  if (UI.radiusInput) UI.radiusInput.value = radius;
-
-  // обновляем ссылку после generateGrid
-  const gs = getGridState();
-  if (!gs) return;
-
-  for (const cell of gs.values()) resetCell(cell);
-
-  if (Array.isArray(data.activeCells)) {
-    for (const key of data.activeCells) {
-      if (gs.has(key)) gs.get(key).active = true;
-      else log(`⚠️ Клетка ${key} отсутствует, пропущена.`, "warn");
-    }
-  }
-
-  if (Array.isArray(data.aspectCells)) {
-    for (const item of data.aspectCells) {
-      const [key, aspect] = item.split(":");
-      if (gs.has(key) && ALL_ASPECTS.includes(aspect)) {
-        const cell = gs.get(key);
-        cell.active = true;
-        cell.aspect = aspect;
-        cell.generated = false;
-      } else {
-        log(`⚠️ Не удалось разместить ${item}.`, "warn");
-      }
-    }
-  }
-
-  refreshUI(true);
-  log(`📥 Состояние загружено (радиус ${radius})`, "success");
+  refreshUI();
+  log(`📥 Состояние загружено (R${currentRadius+1})`, "success");
 }
 
 // =========================================================
@@ -796,14 +371,7 @@ function createAspectIcon(aspect, div) {
 function bindAspectItemEvents(div, aspect) {
   // ЛКМ — выбрать аспект
   div.addEventListener("click", () => {
-    // Убираем выделение со всех элементов
-    document.querySelectorAll('.aspect-item').forEach(el => {
-      el.classList.remove('selected');
-    });
-    // Добавляем выделение на текущий
-    div.classList.add('selected');
-
-    // Устанавливаем текущий аспект (как и раньше)
+    if ($("blockMode").checked) return toggleAspectBlock(aspect);
     setCurrentAspect(aspect, { closeDropdown: true, logPickFromTable: true });
   });
 
@@ -816,7 +384,8 @@ function bindAspectItemEvents(div, aspect) {
 }
 
 function createAspectItem(aspect, status) {
-  const div = document.createElement("div");
+  const div = document.createElement("button");
+  div.setAttribute("aria-label", aspect);
   div.className = "aspect-item";
   div.setAttribute("data-aspect", aspect);
 
@@ -836,109 +405,23 @@ function updateAspectsTable() {
   // Собираем актуальные пользовательские аспекты с поля
   const userAspects = new Set();
   forEachUserAspectCell((cell) => userAspects.add(cell.aspect));
-  currentUserAspects = userAspects;
-
-  UI.aspectsGrid.innerHTML = "";
-
-  const columns = Math.ceil(ALL_ASPECTS.length / CONFIG.COLUMN_SIZE);
-
-  for (let col = 0; col < columns; col++) {
-    for (let row = 0; row < CONFIG.COLUMN_SIZE; row++) {
-      const index = row + col * CONFIG.COLUMN_SIZE;
-      if (index >= ALL_ASPECTS.length) continue;
-
-      const aspect = ALL_ASPECTS[index];
-      const status = {
-        isUsed: currentUsedAspects.has(aspect),
-        isUser: userAspects.has(aspect),
-        isBlocked: blockedAspects.has(aspect),
-      };
-
-      UI.aspectsGrid.appendChild(createAspectItem(aspect, status));
-    }
+  const container = UI.aspectsGrid;
+  if (!container.childElementCount) {
+    container.replaceChildren(...ALL_ASPECTS.map(name => createAspectItem(name, {})));
   }
-}
-
-function positionAspectsPanel() {
-  const gridState = getGridState();
-  if (!gridState) return;
-
-  const panel = UI.aspectsPanel;
-  const grid = document.querySelector(".aspects-grid");
-  if (!panel || !grid) return;
-
-  let maxPixelX = -Infinity;
-
-  for (const [key] of gridState) {
-    const [x, y] = key.split(",").map(Number);
-
-    // hexToPixel должен быть глобальным (из grid.js)
-    const pos = safeCall("hexToPixel", x, y);
-    if (!pos) continue;
-
-    const { px } = pos;
-    if (px > maxPixelX) maxPixelX = px;
+  for (const item of container.children) {
+    const name = item.dataset.aspect;
+    item.setAttribute("aria-label", name + (blockedAspects.has(name) ? " · заблокирован" : ""));
+    item.hidden = !name.includes($("filter").value.trim().toLowerCase());
+    item.setAttribute("aria-pressed", name === currentAspect);
+    item.className = "aspect-item";
+    item.classList.toggle("selected", name === currentAspect);
+    applyAspectClasses(item, {
+      isUsed: currentUsedAspects.has(name),
+      isUser: userAspects.has(name),
+      isBlocked: blockedAspects.has(name),
+    });
   }
-
-  if (maxPixelX === -Infinity) return;
-
-  const HEX_SIZE = window.HEX_SIZE ?? 30;
-  const hexWidth = HEX_SIZE * 1.5;
-  const gap = hexWidth;
-
-  const panelLeft = maxPixelX + gap;
-
-  const columns = Math.ceil(ALL_ASPECTS.length / CONFIG.COLUMN_SIZE);
-  const tableWidth = columns * CONFIG.TABLE_CELL_WIDTH;
-
-  const availableWidth = window.innerWidth - panelLeft - 10;
-  const needsScroll = tableWidth > availableWidth;
-
-  panel.style.position = "fixed";
-  panel.style.left = `${panelLeft}px`;
-  panel.style.display = "block";
-
-  if (needsScroll) {
-    const maxWidth = Math.max(150, availableWidth);
-    panel.style.width = `${maxWidth}px`;
-    grid.style.overflowX = "auto";
-    grid.style.width = "100%";
-  } else {
-    panel.style.width = "auto";
-    grid.style.overflowX = "visible";
-    grid.style.width = "fit-content";
-  }
-
-  const gridHeight =
-    CONFIG.TABLE_ROWS * CONFIG.TABLE_ROW_HEIGHT +
-    (CONFIG.TABLE_ROWS - 1) * CONFIG.TABLE_GAP_SIZE +
-    10;
-
-  const panelHeight = gridHeight + 40;
-  const panelTop = Math.max(10, (window.innerHeight - panelHeight) / 2);
-
-  panel.style.top = `${panelTop}px`;
-  panel.style.height = `${panelHeight}px`;
-  panel.style.overflow = "visible";
-
-  grid.style.maxHeight = `${gridHeight}px`;
-  grid.style.overflowY = "hidden";
-}
-
-function initTableScroll() {
-  const grid = document.querySelector(".aspects-grid");
-  if (!grid) return;
-
-  if (grid._wheelHandler) grid.removeEventListener("wheel", grid._wheelHandler);
-
-  grid._wheelHandler = (e) => {
-    if (grid.scrollWidth > grid.clientWidth && e.deltaY !== 0) {
-      e.preventDefault();
-      grid.scrollLeft += e.deltaY;
-    }
-  };
-
-  grid.addEventListener("wheel", grid._wheelHandler, { passive: false });
 }
 
 function initGlobalTooltip() {
@@ -948,7 +431,7 @@ function initGlobalTooltip() {
   function showTooltip(text, x, y) {
     tooltip.textContent = text;
     tooltip.style.display = "block";
-    tooltip.style.left = x + 15 + "px";
+    tooltip.style.left = Math.max(0, Math.min(x+15, innerWidth-tooltip.offsetWidth-5)) + "px";
     tooltip.style.top = y - 35 + "px";
   }
 
@@ -979,17 +462,13 @@ function initGlobalTooltip() {
   });
 }
 
-function refreshAspectsTable() {
-  updateAspectsTable();
-  setTimeout(() => positionAspectsPanel(), CONFIG.POSITION_DELAY_MS);
-  initGlobalTooltip();
-}
-
+let tableFrame;
 function scheduleTableRefresh() {
-  setTimeout(() => {
-    refreshAspectsTable();
-    initTableScroll();
-  }, CONFIG.TABLE_REFRESH_DELAY_MS);
+  if (tableFrame) return;
+  tableFrame = requestAnimationFrame(() => {
+    tableFrame = null;
+    updateAspectsTable();
+  });
 }
 
 // =========================================================
@@ -1002,11 +481,13 @@ function loadAspectImages() {
   function finishImageLoading() {
     loadedCount++;
     if (loadedCount === ALL_ASPECTS.length) {
-      log(`🖼️ Загружены все иконки аспектов (${loadedCount})`, "success");
+      const missing = [...aspectImages.values()].filter(img => !img).length;
+      if (missing) log("Недоступно иконок: " + missing, "warn");
+      else log("Поле готово · " + loadedCount + " аспектов", "success");
       initCustomSelect();
-      // в исходнике: при onload был scheduleTableRefresh, при onerror setTimeout(refresh, 100)
-      // Чтобы не менять поведение, оставляем scheduleTableRefresh (оно уже включает тайминг),
-      // но добавим короткую задержку в случае, если часть картинок упала (как было).
+      UI.aspectsGrid.replaceChildren();
+      initGlobalTooltip();
+      window.redraw();
       scheduleTableRefresh();
     }
   }
@@ -1017,7 +498,6 @@ function loadAspectImages() {
 
     img.onload = () => {
       aspectImages.set(aspect, img);
-      safeCall("redraw");
       finishImageLoading();
     };
 
@@ -1038,7 +518,7 @@ function initCustomSelect() {
   UI.selectDropdown.innerHTML = "";
 
   ALL_ASPECTS.forEach((aspect) => {
-    const option = document.createElement("div");
+    const option = document.createElement("button");
     option.className = "select-option";
     option.setAttribute("data-aspect", aspect);
     if (aspect === currentAspect) option.classList.add("selected");
@@ -1073,22 +553,9 @@ function initCustomSelect() {
 // =========================================================
 
 function initCanvasAndGrid() {
-  const gridState = getGridState();
-
-  if (UI.radiusInput) UI.radiusInput.value = currentRadius;
-
-  // canvas может быть создан в grid.js как window.canvas
-  let canvas = window.canvas || $("canvas") || $("hexCanvas");
-  if (!canvas) {
-    console.error("Canvas не найден (ожидался id='canvas' или 'hexCanvas' или window.canvas).");
-  } else {
-    window.canvas = canvas;
-    UI.canvas = canvas;
-  }
-
-  safeCall("generateGrid", currentRadius);
-  safeCall("resizeCanvas");
-  safeCall("redraw");
+  window.canvas = UI.canvas = $("hexCanvas");
+  setRadius(currentRadius);
+  window.resizeCanvas();
 
   loadAspectImages();
 }
@@ -1108,17 +575,20 @@ function initMouseControls() {
     const cell = gs.get(key);
     if (currentMode === "activate" && !cell.active) {
       cell.active = true;
-      refreshUI(false);
+      refreshUI();
     } else if (currentMode === "deactivate" && cell.active) {
       cell.active = false;
+      currentUsedAspects.clear();
       clearCell(cell);
-      refreshUI(false);
+      refreshUI();
     }
   }
 
-  canvas.addEventListener("mousedown", (e) => {
+  canvas.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
 
+    if ($("place").checked) return placeAspect(e);
+    canvas.setPointerCapture(e.pointerId);
     isMouseDown = true;
 
     const hex = getHexFromMouseEvent(e);
@@ -1135,12 +605,12 @@ function initMouseControls() {
     e.preventDefault();
   });
 
-  canvas.addEventListener("mouseup", () => {
+  canvas.addEventListener("lostpointercapture", () => {
     isMouseDown = false;
     currentMode = null;
   });
 
-  canvas.addEventListener("mousemove", (e) => {
+  canvas.addEventListener("pointermove", (e) => {
     if (!isMouseDown || currentMode === null) return;
 
     const hex = getHexFromMouseEvent(e);
@@ -1151,7 +621,8 @@ function initMouseControls() {
   });
 
   // ========== ПКМ (установка/удаление аспекта в сетке) ==========
-  canvas.addEventListener("contextmenu", (e) => {
+  canvas.addEventListener("contextmenu", placeAspect);
+  function placeAspect(e) {
     e.preventDefault();
 
     const gs = getGridState();
@@ -1164,12 +635,13 @@ function initMouseControls() {
     const cell = gs.get(key);
 
     if (cell && cell.active) {
+      currentUsedAspects.clear();
       // ЕСЛИ В КЛЕТКЕ УЖЕ ЕСТЬ ТАКОЙ ЖЕ АСПЕКТ — УДАЛЯЕМ
       if (cell.aspect === currentAspect) {
         const removed = cell.aspect;
         clearCell(cell);
 
-        refreshUI(true);
+        refreshUI();
         log(`🗑️ Удалён "${removed}" из (${hex.x},${hex.y})`, "info");
         return false;
       }
@@ -1178,14 +650,14 @@ function initMouseControls() {
       cell.aspect = currentAspect;
       cell.generated = false;
 
-      refreshUI(true);
+      refreshUI();
       log(`📌 Установлен "${cell.aspect}" на (${hex.x},${hex.y})`, "info");
     } else if (cell && !cell.active) {
       log(`❌ Сначала активируйте клетку`, "error");
     }
 
     return false;
-  });
+  }
 }
 
 function initCanvasTooltip() {
@@ -1226,10 +698,15 @@ function initButtons() {
 
   $("exportBtn")?.addEventListener("click", exportState);
 
-  $("copyBtn")?.addEventListener("click", () => {
+  $("copyBtn")?.addEventListener("click", async () => {
     if (!UI.exportText) return;
     UI.exportText.select();
-    document.execCommand("copy");
+    try {
+      if (navigator.clipboard) await navigator.clipboard.writeText(UI.exportText.value);
+      else if (!document.execCommand("copy")) throw new Error();
+    } catch {
+      return log("Скопируйте выделенный текст вручную", "warn");
+    }
     log("📋 JSON скопирован.", "success");
   });
 
@@ -1237,39 +714,31 @@ function initButtons() {
 
 }
 
-function initRadiusButtons() {
-  const buttons = document.querySelectorAll('.radius-btn');
-  if (!buttons.length) return;
-
-  function setActiveButton(radius) {
-    buttons.forEach(btn => {
-      btn.classList.toggle('active', btn.getAttribute('data-radius') == radius);
-    });
-  }
-
-  buttons.forEach(btn => {
-    const radius = parseInt(btn.getAttribute('data-radius'), 10);
-
-    btn.addEventListener('click', () => {
-      if (isNaN(radius) || radius < 2 || radius > 9) return;
-
-      currentRadius = radius;
-      window.currentRadius = radius;
-
-      safeCall("generateGrid", radius);
-      clearPathCache();
-      refreshUI(true);
-
-      log(`🌐 Радиус изменён на R${radius}.`, "info");
-      setActiveButton(radius);
-    });
+function setRadius(radius) {
+  currentRadius = window.currentRadius = radius;
+  currentUsedAspects.clear();
+  window.generateGrid(radius);
+  document.querySelectorAll(".radius-btn").forEach(btn => {
+    const selected = Number(btn.dataset.radius) === radius;
+    btn.classList.toggle("active", selected);
+    btn.setAttribute("aria-pressed", selected);
   });
+}
 
-  // Установить активную кнопку при старте
-  setActiveButton(currentRadius);
+function initRadiusButtons() {
+  document.querySelectorAll(".radius-btn").forEach(btn => {
+    btn.onclick = () => {
+      setRadius(Number(btn.dataset.radius));
+      refreshUI();
+      log("Размер поля R" + (currentRadius + 1));
+    };
+  });
 }
 
 function initSelectUI() {
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape") UI.selectDropdown.classList.remove("show");
+  });
   UI.selectTrigger?.addEventListener("click", () => {
     UI.selectDropdown?.classList.toggle("show");
   });
@@ -1288,350 +757,114 @@ function initSelectUI() {
 
 // Экспортируем для использования в grid.js
 window.scheduleTableRefresh = scheduleTableRefresh;
-window.refreshAspectsTable = refreshAspectsTable;
+window.refreshAspectsTable = updateAspectsTable;
 
 // =========================================================
-// YOLO ONNX РАСПОЗНАВАНИЕ (без критических ReferenceError при ранней загрузке)
-// (логика та же, только рефакторинг)
-// =========================================================
-
-const INPUT = CONFIG.YOLO_INPUT;
-const IOU = CONFIG.YOLO_IOU;
-const MAX_DETECTIONS = CONFIG.YOLO_MAX_DETECTIONS;
-
-let ortSession = null;
-let classNames = [];
-let originalImg = null;
-let conf = CONFIG.YOLO_DEFAULT_CONF;
-
 function recogLog(msg, error = false) {
-  const div = UI.log;
-  if (!div) {
-    console.log("[YOLO]", msg);
-    return;
+  log("[YOLO] " + msg, error ? "error" : "info");
+}
+
+function buildResearchFromDetections(items) {
+  // Estimate the lattice from cell centres, independent of screenshot margins.
+  const cells = items.filter(item => item.cls === "free_hex" || ALL_ASPECTS.includes(item.cls));
+  if (cells.length !== items.length) {
+    const unknown = items.filter(item => !cells.includes(item)).map(item => item.cls);
+    log("Нет рецептов для " + [...new Set(unknown)].join(", ") + ". Проверьте поле.", "warn");
   }
+  const nearest = cells.map(a => Math.min(...cells.filter(b => b !== a)
+    .map(b => Math.hypot(a.x - b.x, a.y - b.y)))).sort((a, b) => a - b);
+  const step = nearest[Math.floor(nearest.length / 2)];
+  if (cells.length < 4 || !(step > 0)) return log("Не удалось определить сетку", "warn");
 
-  const el = document.createElement("div");
-  el.style.color = error ? "#ff8888" : "#88ff88";
-  el.innerText = "[YOLO] " + msg;
-  div.appendChild(el);
-  div.scrollTop = div.scrollHeight;
-  console.log(msg);
-}
-
-function sigmoid(x) {
-  return 1 / (1 + Math.exp(-x));
-}
-
-function iou(a, b) {
-  const x1 = Math.max(a.x, b.x);
-  const y1 = Math.max(a.y, b.y);
-  const x2 = Math.min(a.x + a.w, b.x + b.w);
-  const y2 = Math.min(a.y + a.h, b.y + b.h);
-
-  const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
-  const union = a.w * a.h + b.w * b.h - inter;
-  return union <= 0 ? 0 : inter / union;
-}
-
-async function initYOLO() {
-  try {
-    recogLog("загрузка классов...");
-
-    const resp = await fetch("./models/models/field_class_names.txt");
-    const txt = await resp.text();
-
-    classNames = txt.split(/\r?\n/).filter((x) => x.trim());
-    recogLog("class=" + classNames.length);
-
-    recogLog("загрузка модели...");
-    if (!window.ort?.InferenceSession) {
-      throw new Error("ONNX Runtime (ort) не найден. Проверьте подключение onnxruntime-web.");
-    }
-
-    ortSession = await window.ort.InferenceSession.create("./models/models/field_object_detection.onnx");
-    recogLog("YOLO готова", false);
-  } catch (e) {
-    recogLog(e.message || String(e), true);
+  const xs = cells.map(c => c.x), ys = cells.map(c => c.y);
+  const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
+  const cy = (Math.min(...ys) + Math.max(...ys)) / 2;
+  const mapped = new Map();
+  let radius = 2;
+  for (const cell of cells) {
+    const x = Math.round((cell.x - cx) / (step * Math.sqrt(3) / 2));
+    const y = Math.round((cell.y - cy) / step - x / 2);
+    const distance = Math.max(Math.abs(x), Math.abs(y), Math.abs(x+y));
+    if (distance > 4) continue;
+    radius = Math.max(radius, distance);
+    const key = x + "," + y;
+    if (!mapped.has(key)) mapped.set(key, cell.cls);
   }
-}
-
-function preprocess(img) {
-  const c = document.createElement("canvas");
-  c.width = INPUT;
-  c.height = INPUT;
-
-  const cx = c.getContext("2d");
-  cx.fillStyle = "black";
-  cx.fillRect(0, 0, INPUT, INPUT);
-
-  const scale = Math.min(INPUT / img.width, INPUT / img.height);
-  const w = img.width * scale;
-  const h = img.height * scale;
-  const dx = (INPUT - w) / 2;
-  const dy = (INPUT - h) / 2;
-
-  cx.drawImage(img, dx, dy, w, h);
-
-  const pixels = cx.getImageData(0, 0, INPUT, INPUT).data;
-  const size = INPUT * INPUT;
-  const data = new Float32Array(3 * size);
-
-  for (let i = 0; i < size; i++) {
-    data[i] = pixels[i * 4] / 255;
-    data[size + i] = pixels[i * 4 + 1] / 255;
-    data[2 * size + i] = pixels[i * 4 + 2] / 255;
-  }
-
-  return {
-    tensor: new window.ort.Tensor("float32", data, [1, 3, INPUT, INPUT]),
-    scale,
-    dx,
-    dy,
-  };
-}
-
-async function recognizeAspects(img) {
-  if (!ortSession) return;
-
-  const recognitionCanvas = UI.recognitionCanvas;
-  if (!recognitionCanvas) {
-    recogLog("recognitionCanvas не найден", true);
-    return;
-  }
-  const rctx = recognitionCanvas.getContext("2d");
-
-  try {
-    const prep = preprocess(img);
-
-    const result = await ortSession.run({ images: prep.tensor });
-    const out = result.output0;
-
-    const data = out.data;
-    const dims = out.dims;
-
-    const numPred = dims[2];
-
-    let det = [];
-
-    for (let i = 0; i < numPred; i++) {
-      const cx = data[0 * numPred + i];
-      const cy = data[1 * numPred + i];
-      const w = data[2 * numPred + i];
-      const h = data[3 * numPred + i];
-
-      const obj = sigmoid(data[4 * numPred + i]);
-      if (obj < conf) continue;
-
-      let best = 0;
-      let cls = -1;
-
-      for (let c = 0; c < classNames.length; c++) {
-        const p = sigmoid(data[(c + 5) * numPred + i]);
-        if (p > best) {
-          best = p;
-          cls = c;
-        }
-      }
-
-      const score = obj * best;
-      if (score < conf) continue;
-
-      det.push({
-        x: cx - w / 2,
-        y: cy - h / 2,
-        w,
-        h,
-        score,
-        cls,
-      });
-    }
-
-    det.sort((a, b) => b.score - a.score);
-
-    let final = [];
-    for (const d of det) {
-      let keep = true;
-      for (const f of final) {
-        if (d.cls === f.cls && iou(d, f) > IOU) {
-          keep = false;
-          break;
-        }
-      }
-      if (keep) final.push(d);
-      if (final.length >= MAX_DETECTIONS) break;
-    }
-
-    recognitionCanvas.width = img.width;
-    recognitionCanvas.height = img.height;
-
-    rctx.drawImage(img, 0, 0);
-
-    const recognizedHexes = [];
-
-    for (const d of final) {
-      const x = (d.x - prep.dx) / prep.scale;
-      const y = (d.y - prep.dy) / prep.scale;
-      const w = d.w / prep.scale;
-      const h = d.h / prep.scale;
-
-      const name = classNames[d.cls];
-
-      rctx.strokeStyle = "#ffaa00";
-      rctx.lineWidth = 2;
-      rctx.strokeRect(x, y, w, h);
-
-      rctx.fillStyle = "#ffcc00";
-      rctx.font = "14px monospace";
-      rctx.fillText(name + " " + (d.score * 100).toFixed(1) + "%", x, y - 4);
-
-      recogLog(name + " " + (d.score * 100).toFixed(1) + "%");
-
-      if (name === "script") continue;
-
-      recognizedHexes.push({
-        x: x + w / 2,
-        y: y + h / 2,
-        cls: name,
-      });
-    }
-
-    buildResearchFromDetections(recognizedHexes, img.width, img.height);
-  } catch (e) {
-    recogLog(e.message || String(e), true);
-  }
-}
-
-function buildResearchFromDetections(items, imgWidth, imgHeight) {
-  const gridState = getGridState();
-  if (!gridState) return;
-
-  if (!items.length) return;
-
-  safeCall("generateGrid", 4);
-
-  const gs = getGridState();
-  if (!gs) return;
-
-  for (const cell of gs.values()) resetCell(cell);
-
-  const activeCells = [];
+  if (mapped.size < 4) return log("Проверьте порог распознавания", "warn");
+  setRadius(radius);
+  forEachCell(resetCell);
   const aspectCells = [];
-
-  const imgCenterX = imgWidth / 2;
-  const imgCenterY = imgHeight / 2;
-
-  const free = items
-    .filter((x) => x.cls === "free_hex")
-    .map((x) => ({ x: x.x - imgCenterX, y: x.y - imgCenterY }));
-
-  const xs = [...new Set(free.map((v) => Math.round(v.x)))].sort((a, b) => a - b);
-  const xDiff = [];
-  for (let i = 1; i < xs.length; i++) {
-    const d = xs[i] - xs[i - 1];
-    if (d > 10) xDiff.push(d);
+  for (const [key, name] of mapped) {
+    const cell = getGridState().get(key);
+    cell.active = true;
+    if (name === "free_hex") continue;
+    cell.aspect = name;
+    aspectCells.push(key + ":" + name);
   }
-  const STEP_X = xDiff.length ? xDiff.reduce((a, b) => a + b, 0) / xDiff.length : 1;
-
-  const ys = [...new Set(free.map((v) => Math.round(v.y)))].sort((a, b) => a - b);
-  const yDiff = [];
-  for (let i = 1; i < ys.length; i++) {
-    const d = ys[i] - ys[i - 1];
-    if (d > 10) yDiff.push(d);
-  }
-  const STEP_Y = yDiff.length ? yDiff.reduce((a, b) => a + b, 0) / yDiff.length : 1;
-
-  for (const item of items) {
-    const relX = item.x - imgCenterX;
-    const relY = item.y - imgCenterY;
-
-    const hx = Math.round(relX / STEP_X);
-    const row = Math.round(relY / (STEP_Y * 2));
-    let hy = row - Math.floor(hx / 2);
-
-    const compactLayout = items.length < 25;
-    if (compactLayout && Math.abs(hx) === 1) hy -= 1;
-
-    const key = `${hx},${hy}`;
-    const cell = gs.get(key);
-    if (!cell) continue;
-
-    if (!cell.active) {
-      cell.active = true;
-      activeCells.push(key);
-    }
-
-    if (item.cls === "free_hex") continue;
-
-    cell.aspect = item.cls;
-    cell.generated = false;
-    aspectCells.push(`${key}:${item.cls}`);
-  }
-
-  activeCells.sort((a, b) => {
-    const [ax, ay] = a.split(",").map(Number);
-    const [bx, by] = b.split(",").map(Number);
-    if (ax !== bx) return ax - bx;
-    return ay - by;
-  });
-
-  const state = {
-    version: "full_aspects_4.3",
-    radius: 4,
-    activeCells,
-    aspectCells,
-  };
-
-  if (UI.importText) UI.importText.value = JSON.stringify(state, null, 2);
-
-  refreshUI(true);
-  log("📥 исследование распознано", "success");
+  UI.importText.value = JSON.stringify({
+    version: "full_aspects_4.3", radius, activeCells: [...mapped.keys()], aspectCells
+  }, null, 2);
+  refreshUI();
+  const skipped = items.length - cells.length;
+  const notice = skipped ? " · пропущено без рецепта: " + skipped : "";
+  log("📥 Исследование распознано · R" + (radius+1) + " · аспектов " + aspectCells.length + notice,
+    skipped ? "warn" : "success");
 }
 
 // ---------- Привязка YOLO UI (без ReferenceError, если элементов нет) ----------
 function initYOLOUI() {
-  UI.conf &&
-    (UI.conf.oninput = (e) => {
-      conf = parseFloat(e.target.value);
-      if (UI.confv) UI.confv.innerText = conf;
-      if (originalImg) recognizeAspects(originalImg);
-    });
-
-  UI.clearRecognitionLog &&
-    (UI.clearRecognitionLog.onclick = () => {
-      if (UI.log) UI.log.innerHTML = "";
-    });
-
-  UI.uploadAspects &&
-    (UI.uploadAspects.onchange = (e) => {
-      const file = e.target.files?.[0];
-      if (!file) return;
-
-      const img = new Image();
-      img.onload = () => {
-        originalImg = img;
-        recognizeAspects(img);
-      };
-      img.src = URL.createObjectURL(file);
-    });
-
-  function loadTestImage(name) {
+  let lastResult, timer;
+  function showResult(expected) {
+    if (expected !== revision) return log("Поле изменилось. Результат не применён.", "warn");
+    try {
+      const { cells } = renderRecognition(lastResult, UI.recognitionCanvas, UI.conf.valueAsNumber);
+      buildResearchFromDetections(cells);
+    } catch (e) {
+      recogLog(e.message, true);
+    }
+  }
+  const inputs = [UI.uploadAspects, $("testR3"), $("testR4"), $("testR5"), UI.conf];
+  async function loadImage(src, revoke = false) {
+    clearTimeout(timer);
+    $("busy").hidden = false;
+    inputs.forEach(el => el.disabled = true);
+    lastResult = null;
+    const expected = revision;
     const img = new Image();
-    img.onload = () => {
-      originalImg = img;
-      recognizeAspects(img);
-    };
-    img.src = "./" + name;
+    try {
+      img.src = src;
+      await img.decode();
+      if (img.width * img.height > 16777216) throw new Error("Изображение больше 16 Мп");
+      await initYOLO(recogLog);
+      recogLog("Распознавание…");
+      lastResult = await infer(img);
+      showResult(expected);
+    } catch (e) {
+      recogLog(e.message, true);
+    } finally {
+      $("busy").hidden = true;
+      if (revoke) URL.revokeObjectURL(src);
+      inputs.forEach(el => el.disabled = false);
+    }
   }
 
-  $("testR3")?.addEventListener("click", () => loadTestImage("test_r3.png"));
-  $("testR4")?.addEventListener("click", () => loadTestImage("test_r4.png"));
-  $("testR5")?.addEventListener("click", () => loadTestImage("test_r5.png"));
-
-  initYOLO();
+  UI.conf.oninput = () => {
+    const conf = UI.conf.valueAsNumber;
+    UI.confv.textContent = conf.toFixed(2);
+    clearTimeout(timer);
+    if (lastResult) timer = setTimeout(showResult, 120, revision);
+  };
+  UI.clearRecognitionLog.onclick = () => UI.log.replaceChildren();
+  UI.uploadAspects.onchange = () => {
+    const file = UI.uploadAspects.files[0];
+    UI.uploadAspects.value = "";
+    if (!file) return;
+    if (file.size > 20 * 1024 * 1024) return recogLog("Файл больше 20 МБ", true);
+    loadImage(URL.createObjectURL(file), true);
+  };
+  for (const n of [3, 4, 5]) $("testR" + n).onclick = () => loadImage("test_r" + n + ".png");
 }
 
-// =========================================================
 // MAIN DOMContentLoaded (разбитый на init-функции)
 // =========================================================
 
@@ -1643,6 +876,7 @@ document.addEventListener("DOMContentLoaded", () => {
   initCanvasTooltip();
 
   initButtons();
+  $("filter").oninput = scheduleTableRefresh;
   initSelectUI();
   initRadiusButtons();
 
