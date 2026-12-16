@@ -70,6 +70,35 @@ with sync_playwright() as playwright:
     page.unroute("https://cdn.jsdelivr.net/**")
     print("CDN failure handled", flush=True)
 
+    assert not page.locator("#recipes").evaluate("el => el.open")
+    page.click("#recipes summary")
+    page.wait_for_selector("[data-recipe=auram]")
+    assert page.locator("[data-recipe]").count() == 57
+    page.fill("#recipeFilter", "Auram")
+    row = page.locator("[data-recipe=auram]")
+    row.click()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    load({**saved, "activeCells": ["0,0", "1,0"], "aspectCells": ["0,0:auram", "1,0:terra"]})
+    page.fill("#filter", "")
+    for name in ["aer", "praecantatio"]:
+        page.click(f".aspect-item[data-aspect={name}]", button="right")
+    page.click("#calculateBtn")
+    page.wait_for_function("document.querySelector('#status').textContent.includes('Aer или Praecantatio')")
+    page.select_option("#recipeList select >> nth=0", "terra")
+    page.select_option("#recipeList select >> nth=1", "vacuos")
+    page.click("#recipeList form button:first-of-type")
+    assert page.evaluate("getRecipe('auram')") == ["terra", "vacuos"]
+    page.click("#calculateBtn")
+    page.wait_for_function("document.querySelector('#status').textContent.includes('Сеть построена.')")
+    page.reload()
+    page.wait_for_selector("#aspects-grid img")
+    assert page.evaluate("getRecipe('auram')") == ["terra", "vacuos"]
+    page.click("#recipes summary")
+    row.click()
+    page.click("#recipeList form button[type=button]")
+    assert page.evaluate("getRecipe('auram')") == ["praecantatio", "aer"]
+    print("Recipe editor, diagnosis, custom graph, reload and reset passed", flush=True)
+
     if "--onnx" in sys.argv:
         for n, active, aspects in [(3,19,3), (4,33,4), (5,55,6)]:
             page.click(f"#testR{n}")
