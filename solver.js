@@ -1,15 +1,31 @@
 import { ASPECT_RECIPES } from "./aspectRecipes.js";
 
-const graph = new Map(Object.keys(ASPECT_RECIPES).map(name => [name, []]));
-for (const [name, parts] of Object.entries(ASPECT_RECIPES)) {
-  for (const part of parts) {
-    graph.get(name).push(part);
-    graph.get(part).push(name);
+function buildGraph(recipes) {
+  const graph = new Map(Object.keys(recipes).map(name => [name, new Set()]));
+  for (const [name, parts] of Object.entries(recipes)) {
+    for (const part of parts) {
+      graph.get(name).add(part);
+      graph.get(part).add(name);
+    }
   }
+  return graph;
+}
+
+// A blocked aspect can still be a fixed endpoint next to another fixed endpoint.
+function blockedAnchors(anchors, neighbors, graph, blocked) {
+  const issues = new Map();
+  for (const [key, name] of anchors) {
+    const compatible = graph.get(name);
+    if (neighbors.get(key).some(k => compatible.has(anchors.get(k)))) continue;
+    if ([...compatible].every(part => blocked.has(part))) {
+      issues.set(name, [...compatible].sort());
+    }
+  }
+  return issues;
 }
 
 // Keep one predecessor per aspect per depth. Repetition at another depth is legal.
-function* chains(start, end, blocked, limit) {
+function* chains(graph, start, end, blocked, limit) {
   const layers = [new Map([[start, null]])];
   for (let depth = 1; depth <= limit; depth++) {
     const next = new Map();
@@ -58,7 +74,8 @@ function exactPath(start, end, length, distances, neighbors, occupied, deadline)
   return walk(start, length) ? [...path] : null;
 }
 
-export function solve({ grid, blocked, directions }, progress = () => {}) {
+export function solve({ grid, blocked, directions, recipes = ASPECT_RECIPES }, progress = () => {}) {
+  const graph = buildGraph(recipes);
   const deadline = performance.now() + 3000;
   const neighbors = new Map(), occupied = new Map(), added = new Map();
   for (const [key, cell] of grid) {
@@ -70,6 +87,7 @@ export function solve({ grid, blocked, directions }, progress = () => {}) {
   }
   const [first, ...others] = occupied.keys();
   if (!others.length) throw new Error("Поставьте хотя бы два аспекта");
+  const issues = blockedAnchors(occupied, neighbors, graph, blocked);
   const network = new Set([first]), remaining = new Set(others);
   while (remaining.size && performance.now() < deadline) {
     const pairs = [];
@@ -83,7 +101,7 @@ export function solve({ grid, blocked, directions }, progress = () => {}) {
     let connected = false;
     search: for (const { start, end, dist, min } of pairs) {
       const limit = Math.min(min + 25, neighbors.size - occupied.size + 1);
-      for (const chain of chains(occupied.get(start), occupied.get(end), blocked, limit)) {
+      for (const chain of chains(graph, occupied.get(start), occupied.get(end), blocked, limit)) {
         if (performance.now() >= deadline) break search;
         if (chain.length <= min) continue;
         const path = exactPath(start, end, chain.length - 1, dist, neighbors, occupied, deadline);
@@ -102,5 +120,5 @@ export function solve({ grid, blocked, directions }, progress = () => {}) {
     if (!connected) break;
   }
   const used = network.size > 1 ? new Set([...network].map(key => occupied.get(key))) : new Set();
-  return { added, used, remaining: remaining.size, timedOut: performance.now() >= deadline };
+  return { added, used, issues, remaining: remaining.size, timedOut: performance.now() >= deadline };
 }

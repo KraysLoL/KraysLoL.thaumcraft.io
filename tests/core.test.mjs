@@ -57,3 +57,39 @@ test("YOLOv8 consumes probabilities, including class zero, without another sigmo
   assert.deepEqual(decodeBoxes(output, 2, 0.3), [{ x:2, y:2, w:6, h:6, score:0.8, cls:0 }]);
   assert.throws(() => decodeBoxes(output, 1, 0.3));
 });
+
+import { describeIssue, validRecipe } from "../recipes.js";
+
+test("R5 with 44 cells diagnoses Auram and respects an alternative server recipe", () => {
+  const anchors = {"-4,4":"alienis", "-2,-2":"praecantatio", "4,-4":"cognitio", "2,2":"auram"};
+  const grid = new Map();
+  const columns = ["10111","110111","1000110","11010111","011111011","11010111","1010011","110111","11011"];
+  columns.forEach((column, i) => [...column].forEach((value, j) => {
+    const key = [i-4, j-Math.min(i,4)].join(",");
+    grid.set(key, { active: value === "1", aspect: anchors[key] });
+  }));
+  const blocked = new Set(["aer", "praecantatio", "tenebrae", "perditio"]);
+  const result = solve({ grid, directions, blocked });
+  assert.equal(result.remaining, 1);
+  assert.deepEqual(result.issues.get("auram"), ["aer", "praecantatio"]);
+  assert.equal(describeIssue("auram", result.issues.get("auram")),
+    "Невозможно подключить Auram. Все совместимые аспекты заблокированы. Разблокируйте Aer или Praecantatio.");
+  const recipes = { ...ASPECT_RECIPES, auram: ["vacuos", "terra"] };
+  const custom = solve({ grid, directions, blocked, recipes });
+  assert.equal(custom.remaining, 0);
+  assert.equal(custom.issues.size, 0);
+});
+
+test("adjacent fixed endpoints and reverse recipes prevent false warnings", () => {
+  assert.equal(line(["auram", "aer", "terra"], ["aer", "praecantatio"]).issues.size, 0);
+  assert.equal(line(["lux", null, "terra"], ["aer", "ignis"]).issues.size, 0);
+});
+
+test("recipe validation excludes unknown names, malformed parts and self references", () => {
+  assert.ok(validRecipe("auram", []));
+  assert.ok(validRecipe("auram", ["terra", "aqua"]));
+  assert.ok(!validRecipe("__proto__", []));
+  for (const parts of [null, ["aer"], ["auram","aer"], ["unknown","aer"]]) {
+    assert.ok(!validRecipe("auram", parts));
+  }
+});

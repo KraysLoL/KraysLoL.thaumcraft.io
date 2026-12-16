@@ -69,3 +69,16 @@ input[type=range] { flex:1 }
   strong { font-size:22px }
 }
 [hidden] { display:none }
+
+#recipeCount, #recipeList b { color:#83e5cd }
+#recipeFilter { width:100%; margin:12px 0 }
+#recipeList { max-height: min(52vh, 480px); overflow:auto; overscroll-behavior:contain }
+#recipeList button[data-recipe] { width:100%; display:grid; justify-content:stretch; gap:4px; margin-bottom:5px }
+#recipeList b, #recipeList span { display:flex; align-items:center; gap:5px; flex-wrap:wrap }
+#recipeList span { font-size:14px; color:#c6d6ee }
+#recipeList img { width:22px; height:22px; image-rendering:pixelated }
+#recipeList form { display:grid; gap:8px; grid-template-columns:repeat(2,minmax(0,1fr)); padding:8px 2px 16px }
+#recipeList label { grid-column:1/-1 }
+#recipeList select { min-width:0; font:inherit; border-radius:6px; background:#0c111d; padding:8px 2px }
+#recipeList button[type=submit], #recipeList form button:first-of-type { background:#75e3c2; color:#0a302c }
+#resetRecipes { margin-top:10px }

@@ -56,6 +56,14 @@
       <textarea id="importText" aria-label="Импорт JSON" rows="4" placeholder="Вставьте JSON состояния"></textarea>
       <button id="importBtn">Загрузить состояние</button>
     </details>
+    <details id="recipes">
+      <summary>Рецепты аспектов <span id="recipeCount"></span></summary>
+      <small>Выберите рецепт, чтобы изменить его для своего сервера. Настройки сохраняются в этом браузере и применяются ко всем полям.</small>
+      <input id="recipeFilter" type="search" placeholder="Найти аспект или компонент" aria-label="Поиск по рецептам">
+      <div id="recipeList"></div>
+      <small id="recipeNotice" role="status"></small>
+      <button id="resetRecipes" hidden>Вернуть все стандартные рецепты</button>
+    </details>
     <details><summary>Журнал</summary><div id="log"></div><button id="clearRecognitionLog">Очистить журнал</button></details>
   </aside>
 </main>

@@ -1,3 +1,4 @@
+import { initRecipes, describeIssue } from "./recipes.js";
 import { initYOLO, infer, renderRecognition } from "./detection.js";
 import { ASPECT_RECIPES, ALL_ASPECTS } from "./aspectRecipes.js";
 window.ASPECT_RECIPES = ASPECT_RECIPES;
@@ -254,10 +255,12 @@ function connectAllAspects() {
     refreshUI();
     if (data.remaining) {
       const reason = data.timedOut ? "Истекло время поиска" : "Сеть построена частично";
-      log(reason + ". Не подключено: " + data.remaining, "warn");
+      const summary = reason + ". Не подключено: " + data.remaining + ".";
+      const hints = [...data.issues].map(([name, parts]) => describeIssue(name, parts));
+      log([summary, ...hints].join(" "), "warn");
     } else log("Сеть построена. Добавлено аспектов: " + data.added.size, "success");
   };
-  worker.postMessage({ grid, blocked: blockedAspects, directions: window.getNeighbors() });
+  worker.postMessage({ grid, recipes: ASPECT_RECIPES, blocked: blockedAspects, directions: window.getNeighbors() });
 }
 
 function clearAllAspects() {
@@ -887,5 +890,11 @@ document.addEventListener("DOMContentLoaded", () => {
     "info"
   );
 
+  initRecipes(message => {
+    forEachCell(cell => { if (cell.generated) clearCell(cell); });
+    currentUsedAspects.clear();
+    refreshUI();
+    log(message + " Постройте сеть заново.", "info");
+  });
   initYOLOUI();
 });
